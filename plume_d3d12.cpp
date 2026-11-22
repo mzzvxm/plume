@@ -4116,18 +4116,22 @@ namespace plume {
             const D3D_SHADER_MODEL supportedShaderModels[] = { D3D_SHADER_MODEL_6_0 };
 #       endif
             D3D12_FEATURE_DATA_SHADER_MODEL dataShaderModel = {};
+            bool shaderModelFailed = false;
             for (uint32_t i = 0; i < _countof(supportedShaderModels); i++) {
                 dataShaderModel.HighestShaderModel = supportedShaderModels[i];
                 res = deviceOption->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &dataShaderModel, sizeof(dataShaderModel));
                 if (res != E_INVALIDARG) {
-                    if (FAILED(res)) {
-                        deviceOption->Release();
-                        adapterOption->Release();
-                        continue;
-                    }
-
+                    shaderModelFailed = FAILED(res);
                     break;
                 }
+            }
+
+            // A failed check skips this adapter. This has to happen outside of the loop above: a continue inside it
+            // only moves on to the next shader model and keeps using the device that was just released.
+            if (shaderModelFailed) {
+                deviceOption->Release();
+                adapterOption->Release();
+                continue;
             }
 
             // Determine if the device supports sample locations.
