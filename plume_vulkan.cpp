@@ -123,6 +123,13 @@ namespace plume {
         VK_EXT_HDR_METADATA_EXTENSION_NAME,
         // Vulkan spec requires this to be enabled if supported by the driver.
         VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME,
+#   if defined(__linux__)
+        // NVIDIA NGX (DLSS through NGX directly on Linux, temporal_dlss_ngx.cpp): the device extensions
+        // NVSDK_NGX_VULKAN_RequiredExtensions lists (buffer device addresses are core 1.2 and on already).
+        VK_NVX_BINARY_IMPORT_EXTENSION_NAME,
+        VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME,
+        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME,
+#   endif
     };
 
     // Common functions.
