@@ -1340,7 +1340,9 @@ namespace plume {
 
     // D3D12SwapChain
 
-    D3D12SwapChain::D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc) {
+    D3D12SwapChain::D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc,
+        const D3D12SwapChainCreateHook &createHook)
+    {
         assert(commandQueue != nullptr);
         assert(desc.renderWindow != 0);
 
@@ -1367,39 +1369,87 @@ namespace plume {
         swapChainDesc.SampleDesc.Count = 1;
         swapChainDesc.Flags = swapChainFlags;
 
-        IDXGISwapChain1 *swapChain1;
         IDXGIFactory4 *dxgiFactory = commandQueue->device->renderInterface->dxgiFactory;
-        HRESULT res = dxgiFactory->CreateSwapChainForHwnd(commandQueue->d3d, desc.renderWindow, &swapChainDesc, nullptr, nullptr, &swapChain1);
-        if (FAILED(res)) {
-            fprintf(stderr, "CreateSwapChainForHwnd failed with error code 0x%lX.\n", res);
-            return;
+        D3D12SwapChainCreateResult creation = { S_OK, nullptr, true, true };
+        usesCreateHook = createHook.create != nullptr;
+        if (usesCreateHook) {
+            if ((commandQueue->type != RenderCommandListType::DIRECT) || (commandQueue->d3d == nullptr)) {
+                fprintf(stderr, "D3D12 swap chain creation hook requires a direct queue.\n");
+                return;
+            }
+
+            // Allocate the buffer wrappers before accepting the caller's COM reference.
+            textures.resize(desc.textureCount);
+            creation = createHook.create(createHook.userData, desc.renderWindow, swapChainDesc,
+                nullptr, dxgiFactory, commandQueue->d3d);
+            d3d = creation.swapChain;
+            if (FAILED(creation.status) || (d3d == nullptr)) {
+                fprintf(stderr, "D3D12 swap chain creation hook did not return a usable chain (HRESULT 0x%lX).\n", creation.status);
+                releaseNativeResources();
+                return;
+            }
+
+            DXGI_SWAP_CHAIN_DESC1 actualDesc = {};
+            HRESULT res = d3d->GetDesc1(&actualDesc);
+            if (FAILED(res) || (actualDesc.Format != nativeFormat) || (actualDesc.BufferCount != desc.textureCount)) {
+                fprintf(stderr, "D3D12 swap chain creation hook returned an incompatible description (GetDesc1 0x%lX).\n", res);
+                releaseNativeResources();
+                return;
+            }
+
+            swapChainFlags = actualDesc.Flags;
+            this->desc.enablePresentWait = desc.enablePresentWait && creation.getFrameLatencyWaitableObject;
+        }
+        else {
+            IDXGISwapChain1 *swapChain1;
+            HRESULT res = dxgiFactory->CreateSwapChainForHwnd(commandQueue->d3d, desc.renderWindow, &swapChainDesc, nullptr, nullptr, &swapChain1);
+            if (FAILED(res)) {
+                fprintf(stderr, "CreateSwapChainForHwnd failed with error code 0x%lX.\n", res);
+                return;
+            }
+
+            const D3D12InterfaceHooks &hooks = commandQueue->device->renderInterface->hooks;
+            if (hooks.upgradeSwapChain != nullptr) {
+                hooks.upgradeSwapChain(hooks.userData, &swapChain1);
+            }
+
+            d3d = static_cast<IDXGISwapChain3 *>(swapChain1);
         }
 
-        const D3D12InterfaceHooks &hooks = commandQueue->device->renderInterface->hooks;
-        if (hooks.upgradeSwapChain != nullptr) {
-            hooks.upgradeSwapChain(hooks.userData, &swapChain1);
-        }
-
-        res = dxgiFactory->MakeWindowAssociation(desc.renderWindow, DXGI_MWA_NO_ALT_ENTER);
+        HRESULT res = dxgiFactory->MakeWindowAssociation(desc.renderWindow, DXGI_MWA_NO_ALT_ENTER);
         if (FAILED(res)) {
             fprintf(stderr, "MakeWindowAssociation failed with error code 0x%lX.\n", res);
+            releaseNativeResources();
             return;
         }
-
-        d3d = static_cast<IDXGISwapChain3 *>(swapChain1);
 
         // HDR10: the colour space has to be accepted before anything is drawn. When the output cannot present
         // it the swap chain is released and stays empty; createSwapChain turns that into null.
         if ((desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR) && !applyColorSpace()) {
-            d3d->Release();
-            d3d = nullptr;
+            releaseNativeResources();
             return;
         }
 
-        d3d->SetMaximumFrameLatency(desc.maxFrameLatency);
-        waitableObject = d3d->GetFrameLatencyWaitableObject();
+        if (creation.setMaximumFrameLatency) {
+            res = d3d->SetMaximumFrameLatency(desc.maxFrameLatency);
+            if (usesCreateHook && FAILED(res)) {
+                fprintf(stderr, "SetMaximumFrameLatency failed with error code 0x%lX.\n", res);
+                releaseNativeResources();
+                return;
+            }
+        }
+        if (creation.getFrameLatencyWaitableObject) {
+            waitableObject = d3d->GetFrameLatencyWaitableObject();
+            if (usesCreateHook && (waitableObject == NULL)) {
+                fprintf(stderr, "GetFrameLatencyWaitableObject did not return a handle.\n");
+                releaseNativeResources();
+                return;
+            }
+        }
 
-        textures.resize(desc.textureCount);
+        if (!usesCreateHook) {
+            textures.resize(desc.textureCount);
+        }
 
         for (uint32_t i = 0; i < desc.textureCount; i++) {
             textures[i].device = commandQueue->device;
@@ -1411,17 +1461,26 @@ namespace plume {
             textures[i].desc.flags = RenderTextureFlag::RENDER_TARGET;
         }
 
-        setTextures();
+        if (!setTextures() && usesCreateHook) {
+            releaseNativeResources();
+        }
     }
 
     D3D12SwapChain::~D3D12SwapChain() {
-        // The textures only exist once the swap chain was made (a refused HDR10 colour space ends the constructor early).
-        for (uint32_t i = 0; i < textures.size(); i++) {
-            if (textures[i].d3d != nullptr) {
-                textures[i].d3d->Release();
-                textures[i].d3d = nullptr;
+        releaseNativeResources();
+    }
+
+    void D3D12SwapChain::releaseTextures() {
+        for (auto &texture : textures) {
+            if (texture.d3d != nullptr) {
+                texture.d3d->Release();
+                texture.d3d = nullptr;
             }
         }
+    }
+
+    void D3D12SwapChain::releaseNativeResources() {
+        releaseTextures();
 
         if (waitableObject != NULL) {
             CloseHandle(waitableObject);
@@ -1430,12 +1489,13 @@ namespace plume {
 
         if (d3d != nullptr) {
             d3d->Release();
+            d3d = nullptr;
         }
     }
 
     bool D3D12SwapChain::present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) {
         const D3D12InterfaceHooks &hooks = commandQueue->device->renderInterface->hooks;
-        if (hooks.upgradeSwapChainAtPresent != nullptr) {
+        if (!usesCreateHook && (hooks.upgradeSwapChainAtPresent != nullptr)) {
             IDXGISwapChain1 *current = d3d;
             hooks.upgradeSwapChainAtPresent(hooks.userData, &current);
             d3d = static_cast<IDXGISwapChain3 *>(current);
@@ -1450,6 +1510,9 @@ namespace plume {
     }
 
     void D3D12SwapChain::wait() {
+        if (usesCreateHook && !desc.enablePresentWait) {
+            return;
+        }
         assert(desc.enablePresentWait && "Present wait should've been explicitly enabled during swap chain creation before using the wait function.");
 
         if (waitableObject != NULL) {
@@ -1461,14 +1524,11 @@ namespace plume {
         getWindowSize(width, height);
 
         // Don't resize the swap chain at all if the window doesn't have a valid size.
-        if ((width == 0) || (height == 0)) {
+        if ((d3d == nullptr) || (width == 0) || (height == 0)) {
             return false;
         }
 
-        for (uint32_t i = 0; i < desc.textureCount; i++) {
-            textures[i].d3d->Release();
-            textures[i].d3d = nullptr;
-        }
+        releaseTextures();
 
         HRESULT res = d3d->ResizeBuffers(0, 0, 0, DXGI_FORMAT_UNKNOWN, swapChainFlags);
         if (FAILED(res)) {
@@ -1476,11 +1536,17 @@ namespace plume {
             return false;
         }
 
-        setTextures();
+        if (!setTextures() && usesCreateHook) {
+            releaseTextures();
+            return false;
+        }
 
         // Not assumed to survive the buffers: put the HDR10 state back (a failure here leaves the old one).
         if (desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR) {
-            applyColorSpace();
+            if (!applyColorSpace() && usesCreateHook) {
+                releaseTextures();
+                return false;
+            }
             applyHdrMetadata();
         }
 
@@ -1516,17 +1582,24 @@ namespace plume {
         dstHeight = rect.bottom - rect.top;
     }
 
-    void D3D12SwapChain::setTextures() {
+    bool D3D12SwapChain::setTextures() {
         assert(desc.textureCount == textures.size());
 
+        bool complete = true;
         for (uint32_t i = 0; i < desc.textureCount; i++) {
-            d3d->GetBuffer(i, IID_PPV_ARGS(&textures[i].d3d));
+            const HRESULT res = d3d->GetBuffer(i, IID_PPV_ARGS(&textures[i].d3d));
+            if (usesCreateHook && (FAILED(res) || (textures[i].d3d == nullptr))) {
+                fprintf(stderr, "GetBuffer(%u) failed with error code 0x%lX.\n", i, res);
+                complete = false;
+                break;
+            }
 
             textures[i].desc.width = width;
             textures[i].desc.height = height;
             textures[i].resourceStates = D3D12_RESOURCE_STATE_PRESENT;
             textures[i].layout = RenderTextureLayout::PRESENT;
         }
+        return complete;
     }
 
     RenderTexture *D3D12SwapChain::getTexture(uint32_t textureIndex) {
@@ -1548,7 +1621,8 @@ namespace plume {
     }
 
     bool D3D12SwapChain::isEmpty() const {
-        return (d3d == nullptr) || (width == 0) || (height == 0);
+        return (d3d == nullptr) || (width == 0) || (height == 0) ||
+            (usesCreateHook && (textures.empty() || (textures.front().d3d == nullptr)));
     }
 
     uint32_t D3D12SwapChain::getRefreshRate() const {
@@ -2953,11 +3027,17 @@ namespace plume {
     }
 
     std::unique_ptr<RenderSwapChain> D3D12CommandQueue::createSwapChain(const RenderSwapChainDesc &desc) {
-        std::unique_ptr<D3D12SwapChain> swapChain = std::make_unique<D3D12SwapChain>(this, desc);
+        return createSwapChain(desc, {});
+    }
+
+    std::unique_ptr<RenderSwapChain> D3D12CommandQueue::createSwapChain(const RenderSwapChainDesc &desc,
+        const D3D12SwapChainCreateHook &createHook)
+    {
+        std::unique_ptr<D3D12SwapChain> swapChain = std::make_unique<D3D12SwapChain>(this, desc, createHook);
 
         // An SDR swap chain that failed to build is left empty for the caller to see, as it always was. A swap
         // chain that was asked for another colour space and could not get it is not usable as one.
-        if ((desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR) && (swapChain->d3d == nullptr)) {
+        if ((swapChain->d3d == nullptr) && (createHook.create || (desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR))) {
             return nullptr;
         }
 

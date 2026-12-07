@@ -109,6 +109,36 @@ namespace plume {
         void setCBV(uint32_t descriptorIndex, ID3D12Resource *resource, uint64_t bufferSize);
     };
 
+    struct D3D12SwapChainCreateResult {
+        HRESULT status = E_FAIL;
+        IDXGISwapChain3 *swapChain = nullptr;
+        bool setMaximumFrameLatency = false;
+        bool getFrameLatencyWaitableObject = false;
+    };
+
+    struct D3D12SwapChainCreateHook {
+        void *userData = nullptr;
+
+        // Runs synchronously before Plume creates any chain for the window. The descriptions (including
+        // a possibly null fullscreen description), factory and direct queue are borrowed for this call.
+        // The chain must honor the requested description, but may use different DXGI flags. Plume uses
+        // the actual flags for ResizeBuffers. The result switches independently opt into latency setup.
+        // If either requested step fails, initialization fails. Without a handle, Plume disables
+        // present wait for this chain and wait() is a no-op.
+        //
+        // Any non-null result transfers exactly one COM reference to Plume, even on failure. Success
+        // requires a successful HRESULT and a non-null chain. Plume releases its reference on any
+        // initialization failure or at destruction, and skips both interface swap chain upgrade hooks.
+        // Plume owns each GetBuffer reference and any waitable handle it obtains. Callers must release
+        // their back buffer references before resize or destruction. Plume releases its buffer refs
+        // before ResizeBuffers and takes new ones on success, keeping the same chain ref and handle.
+        // Destruction releases the buffers, closes the handle, then releases the chain. The creator
+        // handles any references it retained and keeps any context the chain needs alive until then.
+        D3D12SwapChainCreateResult (*create)(void *userData, HWND window, const DXGI_SWAP_CHAIN_DESC1 &desc,
+            const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fullscreenDesc, IDXGIFactory4 *factory,
+            ID3D12CommandQueue *directQueue) = nullptr;
+    };
+
     struct D3D12SwapChain : RenderSwapChain {
         RenderSwapChainDesc desc;
         IDXGISwapChain3 *d3d = nullptr;
@@ -124,7 +154,8 @@ namespace plume {
         bool hdrMetadataSet = false;
         RenderHdrMetadata hdrMetadata;
 
-        D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc);
+        D3D12SwapChain(D3D12CommandQueue *commandQueue, const RenderSwapChainDesc &desc,
+            const D3D12SwapChainCreateHook &createHook = {});
         ~D3D12SwapChain() override;
         bool present(uint32_t textureIndex, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount) override;
         void wait() override;
@@ -143,10 +174,15 @@ namespace plume {
         RenderSwapChainColorSpace getColorSpace() const override;
         bool setHdrMetadata(const RenderHdrMetadata &metadata) override;
         void getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const;
-        void setTextures();
+        bool setTextures();
         // HDR10 only: DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, if the output can present it.
         bool applyColorSpace();
         void applyHdrMetadata();
+
+    private:
+        bool usesCreateHook = false;
+        void releaseTextures();
+        void releaseNativeResources();
     };
 
     struct D3D12Framebuffer : RenderFramebuffer {
@@ -296,6 +332,9 @@ namespace plume {
         ~D3D12CommandQueue() override;
         std::unique_ptr<RenderCommandList> createCommandList() override;
         std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc) override;
+        // A non-null callback owns creation for this chain. Initialization failure returns null.
+        std::unique_ptr<RenderSwapChain> createSwapChain(const RenderSwapChainDesc &desc,
+            const D3D12SwapChainCreateHook &createHook);
         void executeCommandLists(const RenderCommandList **commandLists, uint32_t commandListCount, RenderCommandSemaphore **waitSemaphores, uint32_t waitSemaphoreCount, RenderCommandSemaphore **signalSemaphores, uint32_t signalSemaphoreCount, RenderCommandFence *signalFence) override;
         void waitForCommandFence(RenderCommandFence *fence) override;
     };
