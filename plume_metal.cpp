@@ -1379,19 +1379,31 @@ namespace plume {
         functionName->retain();
 
         NS::Error *error = nullptr;
-        const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
-        library = device->mtl->newLibrary(dispatchData, &error);
-
-        if (error != nullptr) {
-            fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n", error->localizedDescription()->utf8String());
-            return;
+        if (size >= 4 && memcmp(data, "MTLB", 4) == 0) {
+            const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
+            library = device->mtl->newLibrary(dispatchData, &error);
+        } else {
+            const std::string source(static_cast<const char *>(data), size);
+            unsigned version = kMetalMslVersion;
+            sscanf(source.c_str(), "// plume_msl_version=%u", &version);
+            MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
+            options->setFastMathEnabled(false);
+            options->setLanguageVersion(version == 30000 ? MTL::LanguageVersion3_0 :
+                version == 30100 ? MTL::LanguageVersion3_1 : MTL::LanguageVersion3_2);
+            library = device->mtl->newLibrary(NS::String::string(source.c_str(), NS::UTF8StringEncoding), options, &error);
+            options->release();
         }
+        if (error != nullptr) {
+            compileError = error->localizedDescription()->utf8String();
+            fprintf(stderr, "Metal shader %s: %s\n", library ? "warning" : "error", compileError.c_str());
+        }
+        if (!library && compileError.empty()) compileError = "Metal returned no library";
     }
 
     MetalShader::~MetalShader() {
         MetalAutoreleasePool releasePool;
         functionName->release();
-        library->release();
+        if (library) library->release();
 
         if (debugName != nullptr) {
             debugName->release();

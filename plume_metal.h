@@ -642,10 +642,14 @@ namespace plume {
         std::unique_ptr<RenderTexture> createTexture(const RenderTextureDesc &desc) override;
     };
 
+    // Runtime shader source defaults to MSL 3.2; a source header can select a test version.
+    static constexpr uint32_t kMetalMslVersion = 30200;
+
     struct MetalShader : RenderShader {
         NS::String *functionName = nullptr;
         RenderShaderFormat format = RenderShaderFormat::UNKNOWN;
         MTL::Library *library = nullptr;
+        std::string compileError;
         NS::String *debugName = nullptr;
 
         MetalShader(const MetalDevice *device, const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format);
