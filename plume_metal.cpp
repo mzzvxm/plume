@@ -1038,8 +1038,10 @@ namespace plume {
             const RenderDescriptorRange &range = desc.descriptorRanges[i];
             uint32_t indexBase = uint32_t(descriptorIndexBases.size());
 
-            descriptorIndexBases.resize(descriptorIndexBases.size() + range.count, indexBase);
-            descriptorBindingIndices.resize(descriptorBindingIndices.size() + range.count, range.binding);
+            const uint32_t count = desc.lastRangeIsBoundless && i + 1 == desc.descriptorRangesCount
+                ? std::max(desc.boundlessRangeSize, 1U) : range.count;
+            descriptorIndexBases.resize(descriptorIndexBases.size() + count, indexBase);
+            descriptorBindingIndices.resize(descriptorBindingIndices.size() + count, range.binding);
         }
 
         // Sort ranges by binding due to how spirv-cross orders them
@@ -1119,11 +1121,12 @@ namespace plume {
 
             bindingToIndex[lastRange.binding] = setBindings.size();
             setBindings.push_back(createBinding(lastRange));
+            setBindings.back().descriptorCount = std::max(desc.boundlessRangeSize, 1U);
 
             MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
             argumentDesc->setDataType(mapDataType(lastRange.type));
             argumentDesc->setIndex(lastRange.binding);
-            argumentDesc->setArrayLength(device->capabilities.maxTextureSize);
+            argumentDesc->setArrayLength(std::max(desc.boundlessRangeSize, 1U));
 
             if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
                 argumentDesc->setTextureType(MTL::TextureType2D);
@@ -1857,18 +1860,29 @@ namespace plume {
     }
 
     void MetalDescriptorSet::setDescriptor(const uint32_t descriptorIndex, const Descriptor *descriptor) {
-        assert(descriptorIndex < setLayout->descriptorBindingIndices.size());
-
+        if (descriptorIndex >= setLayout->descriptorBindingIndices.size()) {
+            fprintf(stderr, "Metal descriptor index %u is out of range.\n", descriptorIndex);
+            return;
+        }
         const uint32_t indexBase = setLayout->descriptorIndexBases[descriptorIndex];
         const uint32_t bindingIndex = setLayout->descriptorBindingIndices[descriptorIndex];
-        const auto &setLayoutBinding = setLayout->setBindings[indexBase];
-        const MTL::DataType dtype = mapDataType(setLayoutBinding.descriptorType);
+        const auto *setLayoutBinding = setLayout->getBinding(bindingIndex);
+        if (!setLayoutBinding || descriptorIndex - indexBase >= setLayoutBinding->descriptorCount) {
+            fprintf(stderr, "Metal descriptor index %u exceeds its binding.\n", descriptorIndex);
+            return;
+        }
+        const MTL::DataType dtype = mapDataType(setLayoutBinding->descriptorType);
         MTL::Resource *nativeResource = nullptr;
         RenderDescriptorRangeType descriptorType = getDescriptorType(bindingIndex);
 
         if (descriptor != nullptr) {
             const uint32_t argumentIndex = descriptorIndex - indexBase + bindingIndex;
-            const uint32_t argumentOffset = argumentIndex * sizeof(uint64_t);
+            const uint64_t argumentOffset = uint64_t(argumentIndex) * sizeof(uint64_t);
+            if (!argumentBuffer.mtl || argumentBuffer.offset > argumentBuffer.mtl->length() ||
+                argumentOffset + sizeof(uint64_t) > argumentBuffer.mtl->length() - argumentBuffer.offset) {
+                fprintf(stderr, "Metal descriptor index %u exceeds the argument buffer.\n", descriptorIndex);
+                return;
+            }
 
             // For Tier 2, get pointer to argument buffer for direct writes
             uint8_t *bufferPtr = nullptr;
