@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <set>
 #include <unordered_set>
 
@@ -650,6 +651,8 @@ namespace plume {
         RenderShaderFormat format = RenderShaderFormat::UNKNOWN;
         MTL::Library *library = nullptr;
         std::string compileError;
+        std::string timingName;
+        mutable std::atomic<bool> timingReported{false};
         NS::String *debugName = nullptr;
 
         MetalShader(const MetalDevice *device, const void *data, uint64_t size, const char *entryPointName, RenderShaderFormat format);
