@@ -2160,11 +2160,11 @@ namespace plume {
         colorAttachments.reserve(desc.colorAttachmentsCount);
         depthAttachmentReadOnly = desc.depthAttachmentReadOnly;
 
-        const MetalTexture *firstTexture = nullptr;
+        const ExtendedRenderTexture *firstTexture = nullptr;
 
         for (uint32_t i = 0; i < desc.colorAttachmentsCount; i++) {
             const MetalTextureView *colorAttachmentView = desc.colorAttachmentViews && desc.colorAttachmentViews[i] ? static_cast<const MetalTextureView *>(desc.colorAttachmentViews[i]) : nullptr;
-            const MetalTexture *colorAttachment = colorAttachmentView ? colorAttachmentView->parentTexture : static_cast<const MetalTexture *>(desc.colorAttachments[i]);
+            const ExtendedRenderTexture *colorAttachment = colorAttachmentView ? colorAttachmentView->parentTexture : static_cast<const ExtendedRenderTexture *>(desc.colorAttachments[i]);
             assert((colorAttachment->desc.flags & RenderTextureFlag::RENDER_TARGET) && "Color attachment must be a render target.");
 
             MetalAttachment attachment;
@@ -2186,7 +2186,7 @@ namespace plume {
 
         if (desc.depthAttachment != nullptr || desc.depthAttachmentView != nullptr) {
             const MetalTextureView *depthAttachmentView = desc.depthAttachmentView ? static_cast<const MetalTextureView *>(desc.depthAttachmentView) : nullptr;
-            const MetalTexture *interfaceDepthAttachment = depthAttachmentView ? depthAttachmentView->parentTexture : static_cast<const MetalTexture *>(desc.depthAttachment);
+            const ExtendedRenderTexture *interfaceDepthAttachment = depthAttachmentView ? depthAttachmentView->parentTexture : static_cast<const ExtendedRenderTexture *>(desc.depthAttachment);
             assert((interfaceDepthAttachment->desc.flags & RenderTextureFlag::DEPTH_TARGET) && "Depth attachment must be a depth target.");
 
             depthAttachment.texture = interfaceDepthAttachment;

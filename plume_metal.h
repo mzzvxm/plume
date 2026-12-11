@@ -269,7 +269,7 @@ namespace plume {
     };
 
     struct MetalAttachment {
-        const MetalTexture *texture = nullptr;
+        const ExtendedRenderTexture *texture = nullptr;
         const MetalTextureView *textureView = nullptr;
         RenderFormat format = RenderFormat::UNKNOWN;
         uint32_t width = 0;
