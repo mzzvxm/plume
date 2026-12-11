@@ -1388,7 +1388,13 @@ namespace plume {
         } else {
             const std::string source(static_cast<const char *>(data), size);
             unsigned version = kMetalMslVersion;
-            sscanf(source.c_str(), "// plume_msl_version=%u", &version);
+            const bool hasVersion = source.rfind("// plume_msl_version=", 0) == 0;
+            const int parsed = sscanf(source.c_str(), "// plume_msl_version=%u", &version);
+            if ((hasVersion && parsed != 1) || (version != 30000 && version != 30100 && version != 30200)) {
+                compileError = "Unsupported Metal shading language version";
+                fprintf(stderr, "Metal shader error: %s.\n", compileError.c_str());
+                return;
+            }
             MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
             options->setFastMathEnabled(false);
             options->setLanguageVersion(version == 30000 ? MTL::LanguageVersion3_0 :
