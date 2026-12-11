@@ -613,6 +613,13 @@ namespace plume {
         MTL::Texture* getTexture() const override { return mtl; }
     };
 
+    // The returned texture is borrowed and remains owned by the Plume texture.
+    // Swap-chain drawables are not ordinary textures and are not exposed here.
+    inline MTL::Texture *GetMetalTexture(const RenderTexture *texture) {
+        const auto *metalTexture = dynamic_cast<const MetalTexture *>(texture);
+        return metalTexture ? metalTexture->getTexture() : nullptr;
+    }
+
     struct MetalTextureView : RenderTextureView {
         MTL::Texture *texture = nullptr;
         const MetalTexture *parentTexture = nullptr;
