@@ -1033,6 +1033,14 @@ namespace plume {
         setBindings.reserve(desc.descriptorRangesCount);
         argumentDescriptors.reserve(totalDescriptors);
 
+        // The boundless range must be last both in declaration order and binding order.
+        if (desc.lastRangeIsBoundless) {
+            assert(desc.descriptorRangesCount > 0);
+            for (uint32_t i = 1; i < desc.descriptorRangesCount; i++) {
+                assert(desc.descriptorRanges[i - 1].binding < desc.descriptorRanges[desc.descriptorRangesCount - 1].binding);
+            }
+        }
+
         // First pass: Calculate descriptor bases and bindings
         for (uint32_t i = 0; i < desc.descriptorRangesCount; i++) {
             const RenderDescriptorRange &range = desc.descriptorRanges[i];
