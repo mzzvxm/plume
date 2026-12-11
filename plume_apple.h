@@ -22,7 +22,8 @@ namespace plume {
 
     // What a CocoaWindow shares with the blocks it queues on the main queue (defined in plume_apple.mm). The
     // blocks outlive the CocoaWindow when they are still queued as it is destroyed, so they hold the state, not
-    // the CocoaWindow, and leave the window alone once the CocoaWindow is gone.
+    // the CocoaWindow, and leave the window alone once the CocoaWindow is gone. The state also retains the window
+    // it wraps, so a window its owner has closed and released is still a valid object for those blocks.
     struct CocoaWindowState;
 
     class CocoaWindow {

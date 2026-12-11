@@ -58,9 +58,12 @@ namespace plume {
 
     struct CocoaWindowState {
         // Held while the NSWindow is used, so a CocoaWindow destroyed on another thread waits for a block that
-        // is running and no block starts after it. Recursive because AppKit may call back into the window
-        // wrapper on the main thread while a block holds it.
-        std::recursive_mutex mutex;
+        // is running and no block starts after it. Not recursive: every function takes it once, and nothing it
+        // calls takes it again.
+        std::mutex mutex;
+        // The NSWindow, retained for as long as the state lives. The window's owner closes it, and may free it,
+        // without waiting for this wrapper or for the blocks still queued on the main queue, so a pointer
+        // without a reference could point at a freed object.
         void* windowHandle = nullptr;
         bool alive = true;
         CocoaWindowAttributes cachedAttributes = {0, 0, 0, 0};
@@ -68,6 +71,30 @@ namespace plume {
         // One queued update of each kind at most: the render thread asks every frame.
         std::atomic<bool> attributesUpdateQueued{false};
         std::atomic<bool> refreshRateUpdateQueued{false};
+
+        explicit CocoaWindowState(void* window)
+            : windowHandle(window != nullptr ? const_cast<void*>(CFRetain(window)) : nullptr) {}
+
+        CocoaWindowState(const CocoaWindowState&) = delete;
+        CocoaWindowState& operator=(const CocoaWindowState&) = delete;
+
+        ~CocoaWindowState() {
+            if (windowHandle == nullptr) {
+                return;
+            }
+
+            // The last owner is the wrapper or a block, on any thread. AppKit objects are deallocated on the main
+            // thread, so another thread hands the release to the main queue. A release still pending when the
+            // process exits is dropped with it.
+            void* window = windowHandle;
+            if ([NSThread isMainThread]) {
+                CFRelease(window);
+            } else {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    CFRelease(window);
+                });
+            }
+        }
     };
 
     // Main thread only, with state.mutex held and state.alive true.
@@ -92,11 +119,9 @@ namespace plume {
     }
 
     CocoaWindow::CocoaWindow(void* window)
-        : state(std::make_shared<CocoaWindowState>()) {
-        state->windowHandle = window;
-
+        : state(std::make_shared<CocoaWindowState>(window)) {
         if ([NSThread isMainThread]) {
-            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            std::lock_guard<std::mutex> lock(state->mutex);
             readWindowAttributes(*state);
             readRefreshRate(*state);
         } else {
@@ -106,10 +131,10 @@ namespace plume {
     }
 
     CocoaWindow::~CocoaWindow() {
-        // Blocks still queued find alive false and leave the window alone: it is closed once this is gone.
-        std::lock_guard<std::recursive_mutex> lock(state->mutex);
+        // Blocks still queued find alive false and leave the window alone: it is closed once this is gone. The
+        // state keeps the window, so a block that is already running has a valid object either way.
+        std::lock_guard<std::mutex> lock(state->mutex);
         state->alive = false;
-        state->windowHandle = nullptr;
     }
 
     void CocoaWindow::updateWindowAttributesInternal(bool forceSync) {
@@ -117,7 +142,7 @@ namespace plume {
         auto updateBlock = ^{
             state->attributesUpdateQueued.store(false);
 
-            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            std::lock_guard<std::mutex> lock(state->mutex);
             if (!state->alive) {
                 return;
             }
@@ -137,7 +162,7 @@ namespace plume {
         auto updateBlock = ^{
             state->refreshRateUpdateQueued.store(false);
 
-            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            std::lock_guard<std::mutex> lock(state->mutex);
             if (!state->alive) {
                 return;
             }
@@ -154,12 +179,12 @@ namespace plume {
 
     void CocoaWindow::getWindowAttributes(CocoaWindowAttributes* attributes) const {
         if ([NSThread isMainThread]) {
-            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            std::lock_guard<std::mutex> lock(state->mutex);
             readWindowAttributes(*state);
             *attributes = state->cachedAttributes;
         } else {
             {
-                std::lock_guard<std::recursive_mutex> lock(state->mutex);
+                std::lock_guard<std::mutex> lock(state->mutex);
                 *attributes = state->cachedAttributes;
             }
 
@@ -169,7 +194,7 @@ namespace plume {
 
     int CocoaWindow::getRefreshRate() const {
         if ([NSThread isMainThread]) {
-            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            std::lock_guard<std::mutex> lock(state->mutex);
             readRefreshRate(*state);
             return state->cachedRefreshRate.load();
         } else {
@@ -188,7 +213,7 @@ namespace plume {
         } else {
             auto state = this->state;
             dispatch_async(dispatch_get_main_queue(), ^{
-                std::lock_guard<std::recursive_mutex> lock(state->mutex);
+                std::lock_guard<std::mutex> lock(state->mutex);
                 if (!state->alive) {
                     return;
                 }
