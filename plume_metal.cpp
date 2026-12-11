@@ -15,6 +15,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 
 #include "plume_metal.h"
@@ -25,6 +26,16 @@ extern "C" {
 }
 
 namespace plume {
+    static void WatchCommandBuffer(MTL::CommandBuffer *buffer, const std::shared_ptr<std::atomic<int64_t>>& failure) {
+        buffer->addCompletedHandler([failure](MTL::CommandBuffer *completed) {
+            if (completed->status() != MTL::CommandBufferStatusError) return;
+            const NS::Error *error = completed->error();
+            const char *domain = error && error->domain() ? error->domain()->utf8String() : nullptr;
+            const int64_t code = domain && std::strcmp(domain, "MTLCommandBufferErrorDomain") == 0 ? error->code() : 0;
+            NoteMetalCommandBufferFailure(failure, code);
+        });
+    }
+
     // MARK: - Constants
 
     static constexpr size_t MAX_DRAWABLES = 3;
@@ -2025,6 +2036,7 @@ namespace plume {
 
         // Create a new command buffer just for presenting
         MTL::CommandBuffer *presentBuffer = commandQueue->mtl->commandBufferWithUnretainedReferences();
+        WatchCommandBuffer(presentBuffer, commandQueue->device->commandBufferError);
         presentBuffer->setLabel(MTLSTR("Present Command Buffer"));
         presentBuffer->enqueue();
 
@@ -2130,6 +2142,7 @@ namespace plume {
         // Create a command buffer just to encode the signal
         MetalAutoreleasePool releasePool;
         MTL::CommandBuffer *acquireBuffer = commandQueue->mtl->commandBufferWithUnretainedReferences();
+        WatchCommandBuffer(acquireBuffer, commandQueue->device->commandBufferError);
         acquireBuffer->setLabel(MTLSTR("Acquire Drawable Command Buffer"));
         const MetalCommandSemaphore *interfaceSemaphore = static_cast<MetalCommandSemaphore *>(signalSemaphore);
         acquireBuffer->enqueue();
@@ -2344,6 +2357,7 @@ namespace plume {
         MetalAutoreleasePool releasePool;
         startedEncoding = false;
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
+        WatchCommandBuffer(mtl, device->commandBufferError);
         mtl->retain();
         mtl->setLabel(MTLSTR("RT64 Command List"));
 
@@ -3821,6 +3835,7 @@ namespace plume {
         // Create a new command buffer to encode the wait semaphores into
         MetalAutoreleasePool releasePool;
         MTL::CommandBuffer* cmdBuffer = mtl->commandBufferWithUnretainedReferences();
+        WatchCommandBuffer(cmdBuffer, device->commandBufferError);
         cmdBuffer->setLabel(MTLSTR("Wait Command Buffer"));
         cmdBuffer->enqueue();
 
@@ -3847,8 +3862,11 @@ namespace plume {
         interfaceCommandList->mtl->enqueue();
 
         if (signalFence != nullptr) {
-            interfaceCommandList->mtl->addCompletedHandler([signalFence](MTL::CommandBuffer* cmdBuffer) {
-                dispatch_semaphore_signal(static_cast<MetalCommandFence *>(signalFence)->semaphore);
+            dispatch_semaphore_t semaphore = static_cast<MetalCommandFence *>(signalFence)->semaphore;
+            dispatch_retain(semaphore);
+            interfaceCommandList->mtl->addCompletedHandler([semaphore](MTL::CommandBuffer* cmdBuffer) {
+                dispatch_semaphore_signal(semaphore);
+                dispatch_release(semaphore);
             });
         }
 
@@ -3864,7 +3882,9 @@ namespace plume {
     void MetalCommandQueue::waitForCommandFence(RenderCommandFence *fence) {
         MetalAutoreleasePool releasePool;
         const MetalCommandFence *metalFence = static_cast<MetalCommandFence *>(fence);
-        dispatch_semaphore_wait(metalFence->semaphore, DISPATCH_TIME_FOREVER);
+        while (dispatch_semaphore_wait(metalFence->semaphore, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_MSEC)) != 0) {
+            if (device->commandBufferError->load(std::memory_order_acquire) != 0) return;
+        }
     }
 
     // MetalPipelineLayout

@@ -718,7 +718,13 @@ namespace plume {
         void bindDescriptorSets(MTL::CommandEncoder* encoder, const MetalDescriptorSet* const* descriptorSets, uint32_t descriptorSetCount, bool isCompute, uint32_t startIndex, std::unordered_set<MetalDescriptorSet*>& encoderDescriptorSets, bool usingResidencySets) const;
     };
 
+    inline void NoteMetalCommandBufferFailure(const std::shared_ptr<std::atomic<int64_t>>& failure, int64_t code) {
+        int64_t expected = 0;
+        failure->compare_exchange_strong(expected, code ? code : -1, std::memory_order_release);
+    }
+
     struct MetalDevice : RenderDevice {
+        std::shared_ptr<std::atomic<int64_t>> commandBufferError = std::make_shared<std::atomic<int64_t>>(0);
         MTL::Device *mtl = nullptr;
         MetalInterface *renderInterface = nullptr;
         RenderDeviceCapabilities capabilities;
