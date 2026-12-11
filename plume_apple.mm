@@ -56,87 +56,111 @@ namespace plume {
 
     // MARK: - CocoaWindow
 
+    struct CocoaWindowState {
+        // Held while the NSWindow is used, so a CocoaWindow destroyed on another thread waits for a block that
+        // is running and no block starts after it. Recursive because AppKit may call back into the window
+        // wrapper on the main thread while a block holds it.
+        std::recursive_mutex mutex;
+        void* windowHandle = nullptr;
+        bool alive = true;
+        CocoaWindowAttributes cachedAttributes = {0, 0, 0, 0};
+        std::atomic<int> cachedRefreshRate{0};
+        // One queued update of each kind at most: the render thread asks every frame.
+        std::atomic<bool> attributesUpdateQueued{false};
+        std::atomic<bool> refreshRateUpdateQueued{false};
+    };
+
+    // Main thread only, with state.mutex held and state.alive true.
+    static void readWindowAttributes(CocoaWindowState &state) {
+        NSWindow *nsWindow = (__bridge NSWindow *)state.windowHandle;
+        NSRect contentFrame = [[nsWindow contentView] frame];
+        CGFloat scaleFactor = getScaleFactor(nsWindow);
+
+        state.cachedAttributes.x = (int)round(contentFrame.origin.x);
+        state.cachedAttributes.y = (int)round(contentFrame.origin.y);
+        state.cachedAttributes.width = (int)round(contentFrame.size.width * scaleFactor);
+        state.cachedAttributes.height = (int)round(contentFrame.size.height * scaleFactor);
+    }
+
+    // Main thread only, with state.mutex held and state.alive true.
+    static void readRefreshRate(CocoaWindowState &state) {
+        NSWindow *nsWindow = (__bridge NSWindow *)state.windowHandle;
+        NSScreen *screen = [nsWindow screen];
+        if (@available(macOS 12.0, *)) {
+            state.cachedRefreshRate.store((int)[screen maximumFramesPerSecond]);
+        }
+    }
+
     CocoaWindow::CocoaWindow(void* window)
-        : windowHandle(window), cachedRefreshRate(0) {
-        cachedAttributes = {0, 0, 0, 0};
+        : state(std::make_shared<CocoaWindowState>()) {
+        state->windowHandle = window;
 
         if ([NSThread isMainThread]) {
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
-            NSRect contentFrame = [[nsWindow contentView] frame];
-            CGFloat scaleFactor = getScaleFactor(nsWindow);
-
-            cachedAttributes.x = (int)round(contentFrame.origin.x);
-            cachedAttributes.y = (int)round(contentFrame.origin.y);
-            cachedAttributes.width = (int)round(contentFrame.size.width * scaleFactor);
-            cachedAttributes.height = (int)round(contentFrame.size.height * scaleFactor);
-
-            NSScreen *screen = [nsWindow screen];
-            if (@available(macOS 12.0, *)) {
-                cachedRefreshRate.store((int)[screen maximumFramesPerSecond]);
-            }
+            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            readWindowAttributes(*state);
+            readRefreshRate(*state);
         } else {
             updateWindowAttributesInternal(true);
             updateRefreshRateInternal(true);
         }
     }
 
-    CocoaWindow::~CocoaWindow() {}
+    CocoaWindow::~CocoaWindow() {
+        // Blocks still queued find alive false and leave the window alone: it is closed once this is gone.
+        std::lock_guard<std::recursive_mutex> lock(state->mutex);
+        state->alive = false;
+        state->windowHandle = nullptr;
+    }
 
     void CocoaWindow::updateWindowAttributesInternal(bool forceSync) {
+        auto state = this->state;
         auto updateBlock = ^{
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
-            NSRect contentFrame = [[nsWindow contentView] frame];
-            CGFloat scaleFactor = getScaleFactor(nsWindow);
+            state->attributesUpdateQueued.store(false);
 
-            std::lock_guard<std::mutex> lock(attributesMutex);
-            cachedAttributes.x = (int)round(contentFrame.origin.x);
-            cachedAttributes.y = (int)round(contentFrame.origin.y);
-            cachedAttributes.width = (int)round(contentFrame.size.width * scaleFactor);
-            cachedAttributes.height = (int)round(contentFrame.size.height * scaleFactor);
+            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            if (!state->alive) {
+                return;
+            }
+
+            readWindowAttributes(*state);
         };
 
         if (forceSync) {
             dispatch_sync(dispatch_get_main_queue(), updateBlock);
-        } else {
+        } else if (!state->attributesUpdateQueued.exchange(true)) {
             dispatch_async(dispatch_get_main_queue(), updateBlock);
         }
     }
 
     void CocoaWindow::updateRefreshRateInternal(bool forceSync) {
+        auto state = this->state;
         auto updateBlock = ^{
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
-            NSScreen *screen = [nsWindow screen];
-            if (@available(macOS 12.0, *)) {
-                cachedRefreshRate.store((int)[screen maximumFramesPerSecond]);
+            state->refreshRateUpdateQueued.store(false);
+
+            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            if (!state->alive) {
+                return;
             }
+
+            readRefreshRate(*state);
         };
 
         if (forceSync) {
             dispatch_sync(dispatch_get_main_queue(), updateBlock);
-        } else {
+        } else if (!state->refreshRateUpdateQueued.exchange(true)) {
             dispatch_async(dispatch_get_main_queue(), updateBlock);
         }
     }
 
     void CocoaWindow::getWindowAttributes(CocoaWindowAttributes* attributes) const {
         if ([NSThread isMainThread]) {
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
-            NSRect contentFrame = [[nsWindow contentView] frame];
-            CGFloat scaleFactor = getScaleFactor(nsWindow);
-
-            {
-                std::lock_guard<std::mutex> lock(attributesMutex);
-                const_cast<CocoaWindow*>(this)->cachedAttributes.x = (int)round(contentFrame.origin.x);
-                const_cast<CocoaWindow*>(this)->cachedAttributes.y = (int)round(contentFrame.origin.y);
-                const_cast<CocoaWindow*>(this)->cachedAttributes.width = (int)round(contentFrame.size.width * scaleFactor);
-                const_cast<CocoaWindow*>(this)->cachedAttributes.height = (int)round(contentFrame.size.height * scaleFactor);
-
-                *attributes = cachedAttributes;
-            }
+            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            readWindowAttributes(*state);
+            *attributes = state->cachedAttributes;
         } else {
             {
-                std::lock_guard<std::mutex> lock(attributesMutex);
-                *attributes = cachedAttributes;
+                std::lock_guard<std::recursive_mutex> lock(state->mutex);
+                *attributes = state->cachedAttributes;
             }
 
             const_cast<CocoaWindow*>(this)->updateWindowAttributesInternal(false);
@@ -145,18 +169,11 @@ namespace plume {
 
     int CocoaWindow::getRefreshRate() const {
         if ([NSThread isMainThread]) {
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
-            NSScreen *screen = [nsWindow screen];
-
-            if (@available(macOS 12.0, *)) {
-                int freshRate = (int)[screen maximumFramesPerSecond];
-                const_cast<CocoaWindow*>(this)->cachedRefreshRate.store(freshRate);
-                return freshRate;
-            }
-
-            return cachedRefreshRate.load();
+            std::lock_guard<std::recursive_mutex> lock(state->mutex);
+            readRefreshRate(*state);
+            return state->cachedRefreshRate.load();
         } else {
-            int rate = cachedRefreshRate.load();
+            int rate = state->cachedRefreshRate.load();
 
             const_cast<CocoaWindow*>(this)->updateRefreshRateInternal(false);
 
@@ -166,11 +183,17 @@ namespace plume {
 
     void CocoaWindow::toggleFullscreen() {
         if ([NSThread isMainThread]) {
-            NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
+            NSWindow *nsWindow = (__bridge NSWindow *)state->windowHandle;
             [nsWindow toggleFullScreen:NULL];
         } else {
+            auto state = this->state;
             dispatch_async(dispatch_get_main_queue(), ^{
-                NSWindow *nsWindow = (__bridge NSWindow *)windowHandle;
+                std::lock_guard<std::recursive_mutex> lock(state->mutex);
+                if (!state->alive) {
+                    return;
+                }
+
+                NSWindow *nsWindow = (__bridge NSWindow *)state->windowHandle;
                 [nsWindow toggleFullScreen:NULL];
             });
         }

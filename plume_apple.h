@@ -8,6 +8,7 @@
 #pragma once
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include "plume_render_interface_types.h"
 
@@ -19,17 +20,22 @@ namespace plume {
         int width, height;
     };
 
+    // What a CocoaWindow shares with the blocks it queues on the main queue (defined in plume_apple.mm). The
+    // blocks outlive the CocoaWindow when they are still queued as it is destroyed, so they hold the state, not
+    // the CocoaWindow, and leave the window alone once the CocoaWindow is gone.
+    struct CocoaWindowState;
+
     class CocoaWindow {
-        void* windowHandle;
-        CocoaWindowAttributes cachedAttributes;
-        std::atomic<int> cachedRefreshRate;
-        mutable std::mutex attributesMutex;
+        std::shared_ptr<CocoaWindowState> state;
 
         void updateWindowAttributesInternal(bool forceSync = false);
         void updateRefreshRateInternal(bool forceSync = false);
     public:
         CocoaWindow(void* window);
         ~CocoaWindow();
+
+        CocoaWindow(const CocoaWindow&) = delete;
+        CocoaWindow& operator=(const CocoaWindow&) = delete;
 
         // Get cached window attributes, may trigger async update
         void getWindowAttributes(CocoaWindowAttributes* attributes) const;
