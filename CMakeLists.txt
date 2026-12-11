@@ -112,6 +112,7 @@ endif()
 
 # Platform-specific includes and shader compilation
 if(APPLE)
+    target_link_libraries(plume PUBLIC "-framework Foundation" "-framework CoreFoundation" "-framework IOKit" "-framework Metal" "-framework QuartzCore" "-framework AppKit")
     if(PLUME_APPLE_RETINA_ENABLED)
         target_compile_definitions(plume PRIVATE PLUME_APPLE_RETINA_ENABLED)
     endif()
