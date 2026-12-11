@@ -3086,6 +3086,22 @@ namespace plume {
                 dstOrigin
             );
             activeBlitEncoder->popDebugGroup();
+        } else if (dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLocation.type == RenderTextureCopyType::SUBRESOURCE) {
+            assert(srcTexture != nullptr && dstBuffer != nullptr);
+            assert(dstX == 0 && dstY == 0 && dstZ == 0);
+            const auto &footprint = dstLocation.placedFootprint;
+            const uint32_t blockWidth = RenderFormatBlockWidth(srcTexture->desc.format);
+            const uint32_t bytesPerRow = ((footprint.rowWidth + blockWidth - 1) / blockWidth) * RenderFormatSize(srcTexture->desc.format);
+            const uint32_t bytesPerImage = bytesPerRow * ((footprint.height + blockWidth - 1) / blockWidth);
+            MTL::Origin origin = { 0, 0, 0 };
+            MTL::Size size = { footprint.width, footprint.height, footprint.depth };
+            if (srcBox != nullptr) {
+                origin = { NS::UInteger(srcBox->left), NS::UInteger(srcBox->top), NS::UInteger(srcBox->front) };
+                size = { NS::UInteger(srcBox->right - srcBox->left), NS::UInteger(srcBox->bottom - srcBox->top), NS::UInteger(srcBox->back - srcBox->front) };
+            }
+            activeBlitEncoder->copyFromTexture(srcTexture->mtl, srcLocation.subresource.arrayIndex,
+                srcLocation.subresource.mipLevel, origin, size, dstBuffer->mtl,
+                footprint.offset, bytesPerRow, bytesPerImage);
         } else {
             assert(dstTexture != nullptr);
             assert(srcTexture != nullptr);
