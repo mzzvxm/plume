@@ -457,6 +457,11 @@ namespace plume {
 
         MTL::Fence *timestampQueryFence = nullptr;
 
+        // Autorelease pool for the whole command list, pushed in begin() and
+        // popped in end()/commit(). Functions called while recording may
+        // still push/pop their own pools on top of it (LIFO).
+        void *frameReleasePool = nullptr;
+
         std::unordered_set<MetalDescriptorSet*> currentEncoderDescriptorSets;
         void bindEncoderResources(MTL::CommandEncoder* encoder, bool isCompute);
 

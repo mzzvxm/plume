@@ -2336,6 +2336,11 @@ namespace plume {
     }
 
     MetalCommandList::~MetalCommandList() {
+        if (frameReleasePool != nullptr) {
+            objc_autoreleasePoolPop(frameReleasePool);
+            frameReleasePool = nullptr;
+        }
+
         MetalAutoreleasePool releasePool;
 
         if (mtl != nullptr) {
@@ -2353,8 +2358,12 @@ namespace plume {
 
     void MetalCommandList::begin() {
         assert(mtl == nullptr);
+        assert(frameReleasePool == nullptr);
 
-        MetalAutoreleasePool releasePool;
+        // One autorelease pool for the entire command list instead of one
+        // per draw call. Previously drawInstanced/drawIndexedInstanced each
+        // pushed/popped a pool, i.e. thousands of times per frame.
+        frameReleasePool = objc_autoreleasePoolPush();
         startedEncoding = false;
         timestampWaitPending = false;
         mtl = queue->mtl->commandBufferWithUnretainedReferences();
@@ -2373,7 +2382,8 @@ namespace plume {
     }
 
     void MetalCommandList::end() {
-        MetalAutoreleasePool releasePool;
+        // No local pool here: recording finishes under frameReleasePool,
+        // which is popped at the end of this function.
         endActiveRenderEncoder();
         handlePendingClears();
 
@@ -2387,12 +2397,23 @@ namespace plume {
             vertexBuffers[i] = nullptr;
             vertexBufferOffsets[i] = 0;
         }
+
+        if (frameReleasePool != nullptr) {
+            objc_autoreleasePoolPop(frameReleasePool);
+            frameReleasePool = nullptr;
+        }
     }
 
     void MetalCommandList::commit() {
         mtl->commit();
         mtl->release();
         mtl = nullptr;
+
+        // Safety net if commit() is reached without a matching end().
+        if (frameReleasePool != nullptr) {
+            objc_autoreleasePoolPop(frameReleasePool);
+            frameReleasePool = nullptr;
+        }
     }
 
     void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
@@ -2589,7 +2610,8 @@ namespace plume {
     void MetalCommandList::drawInstanced(const uint32_t vertexCountPerInstance, const uint32_t instanceCount, const uint32_t startVertexLocation, const uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
 
-        MetalAutoreleasePool releasePool;
+        // Autoreleased objects created while recording are covered by the
+        // frame pool pushed in begin(), not a per-draw pool.
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
 
@@ -2599,7 +2621,7 @@ namespace plume {
     void MetalCommandList::drawIndexedInstanced(const uint32_t indexCountPerInstance, const uint32_t instanceCount, const uint32_t startIndexLocation, const int32_t baseVertexLocation, const uint32_t startInstanceLocation) {
         assert(activeGraphicsPipelineLayout != nullptr);
 
-        MetalAutoreleasePool releasePool;
+        // See drawInstanced(): the frame pool from begin() covers this call.
         checkActiveRenderEncoder();
         checkForUpdatesInGraphicsState();
 
@@ -3773,17 +3795,26 @@ namespace plume {
             return;
         }
 
+        // Declare each resource with the encoder at most once. Addressable
+        // resources are declared Read|Write (a superset of the per-entry
+        // descriptor usages below), so descriptor entries naming an
+        // already-declared resource are skipped instead of issuing a
+        // duplicate useResource() call for the same resource.
+        std::unordered_set<MTL::Resource*> declaredResources;
+
         if (isCompute) {
             auto* computeEncoder = static_cast<MTL::ComputeCommandEncoder*>(encoder);
             {
                 std::lock_guard lock(device->resourcesMutex);
                 for (const auto* resource : device->gpuAddressableResources) {
-                    computeEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+                    if (declaredResources.insert(const_cast<MTL::Resource*>(resource)).second) {
+                        computeEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+                    }
                 }
             }
             for (const auto* descriptorSet : currentEncoderDescriptorSets) {
                 for (const auto& entry : descriptorSet->resourceEntries) {
-                    if (entry.resource != nullptr) {
+                    if (entry.resource != nullptr && declaredResources.insert(entry.resource).second) {
                         computeEncoder->useResource(entry.resource, mapResourceUsage(entry.type));
                     }
                 }
@@ -3793,12 +3824,14 @@ namespace plume {
             {
                 std::lock_guard lock(device->resourcesMutex);
                 for (const auto* resource : device->gpuAddressableResources) {
-                    renderEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+                    if (declaredResources.insert(const_cast<MTL::Resource*>(resource)).second) {
+                        renderEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+                    }
                 }
             }
             for (const auto* descriptorSet : currentEncoderDescriptorSets) {
                 for (const auto& entry : descriptorSet->resourceEntries) {
-                    if (entry.resource != nullptr) {
+                    if (entry.resource != nullptr && declaredResources.insert(entry.resource).second) {
                         renderEncoder->useResource(entry.resource, mapResourceUsage(entry.type), MTL::RenderStageVertex | MTL::RenderStageFragment);
                     }
                 }
