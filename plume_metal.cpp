@@ -1288,12 +1288,9 @@ namespace plume {
         descriptor->setArrayLength(desc.arraySize);
         descriptor->setSampleCount(desc.multisampling.sampleCount);
 
-        MTL::TextureUsage usage = mapTextureUsage(desc.flags);
-        // Add shader write usage if this texture might be used as a resolve target
-        if (desc.multisampling.sampleCount == 1 && (usage & MTL::TextureUsageRenderTarget)) {
-            usage |= MTL::TextureUsageShaderWrite;
-        }
-        descriptor->setUsage(usage);
+        // Shader write usage only where the caller asks for it (UNORDERED_ACCESS): Apple GPUs store a texture
+        // that a shader may write without lossless compression, which costs memory bandwidth on every pass.
+        descriptor->setUsage(mapTextureUsage(desc.flags));
 
         this->mtl = device->mtl->newTexture(descriptor);
         device->addResource(mtl);
@@ -3257,8 +3254,6 @@ namespace plume {
         const MetalTexture *dst = static_cast<const MetalTexture *>(dstTexture);
         const MetalTexture *src = static_cast<const MetalTexture *>(srcTexture);
 
-        assert(dst->mtl->usage() & MTL::TextureUsageShaderWrite);
-
         // Check if we can use full texture resolve
         const bool canUseFullResolve =
         (dst->desc.width == src->desc.width) &&
@@ -3274,6 +3269,9 @@ namespace plume {
             resolveTexture(dstTexture, srcTexture);
             return;
         }
+
+        // A partial resolve is written by a compute shader.
+        assert((dst->mtl->usage() & MTL::TextureUsageShaderWrite) && "A partial resolve on Metal needs a destination made with UNORDERED_ACCESS.");
 
         endOtherEncoders(EncoderType::Resolve);
         checkActiveResolveTextureComputeEncoder();
