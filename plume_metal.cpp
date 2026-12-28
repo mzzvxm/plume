@@ -3102,8 +3102,8 @@ namespace plume {
         checkActiveBlitEncoder();
         activeType = EncoderType::Blit;
 
-        const MetalTexture *dstTexture = static_cast<const MetalTexture *>(dstLocation.texture);
-        const MetalTexture *srcTexture = static_cast<const MetalTexture *>(srcLocation.texture);
+        const ExtendedRenderTexture *dstTexture = static_cast<const ExtendedRenderTexture *>(dstLocation.texture);
+        const ExtendedRenderTexture *srcTexture = static_cast<const ExtendedRenderTexture *>(srcLocation.texture);
         const MetalBuffer *dstBuffer = static_cast<const MetalBuffer *>(dstLocation.buffer);
         const MetalBuffer *srcBuffer = static_cast<const MetalBuffer *>(srcLocation.buffer);
 
@@ -3131,7 +3131,7 @@ namespace plume {
                 bytesPerRow,
                 bytesPerImage,
                 size,
-                dstTexture->mtl,
+                dstTexture->getTexture(),
                 dstLocation.subresource.arrayIndex,
                 dstLocation.subresource.mipLevel,
                 dstOrigin
@@ -3150,7 +3150,7 @@ namespace plume {
                 origin = { NS::UInteger(srcBox->left), NS::UInteger(srcBox->top), NS::UInteger(srcBox->front) };
                 size = { NS::UInteger(srcBox->right - srcBox->left), NS::UInteger(srcBox->bottom - srcBox->top), NS::UInteger(srcBox->back - srcBox->front) };
             }
-            activeBlitEncoder->copyFromTexture(srcTexture->mtl, srcLocation.subresource.arrayIndex,
+            activeBlitEncoder->copyFromTexture(srcTexture->getTexture(), srcLocation.subresource.arrayIndex,
                 srcLocation.subresource.mipLevel, origin, size, dstBuffer->mtl,
                 footprint.offset, bytesPerRow, bytesPerImage);
         } else {
@@ -3171,12 +3171,12 @@ namespace plume {
             const MTL::Origin dstOrigin = { dstX, dstY, dstZ };
 
             activeBlitEncoder->copyFromTexture(
-                srcTexture->mtl,                    // source texture
+                srcTexture->getTexture(),           // source texture
                 srcLocation.subresource.arrayIndex, // source slice (baseArrayLayer)
                 srcLocation.subresource.mipLevel,   // source mipmap level
                 srcOrigin,                          // source origin
                 size,                               // copy size
-                dstTexture->mtl,                    // destination texture
+                dstTexture->getTexture(),           // destination texture
                 dstLocation.subresource.arrayIndex, // destination slice (baseArrayLayer)
                 dstLocation.subresource.mipLevel,   // destination mipmap level
                 dstOrigin                           // destination origin
