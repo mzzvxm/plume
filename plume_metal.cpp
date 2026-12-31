@@ -2105,7 +2105,14 @@ namespace plume {
         MetalAutoreleasePool releasePool;
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (layer == nullptr) || (width != windowWidth) || (height != windowHeight);
+        if ((layer == nullptr) || (width != windowWidth) || (height != windowHeight)) {
+            return true;
+        }
+
+        // Whoever owns the layer's view may set the drawable size back to the window's (SDL does on every
+        // view resize), which a filtered size would not notice.
+        return drawableSizeFilter != nullptr && width > 0 && height > 0 &&
+            !CGSizeEqualToSize(layer->drawableSize(), CGSizeMake(width, height));
     }
 
     void MetalSwapChain::setVsyncEnabled(const bool vsyncEnabled) {
@@ -2193,6 +2200,9 @@ namespace plume {
         windowWrapper->getWindowAttributes(&attributes);
         dstWidth = attributes.width;
         dstHeight = attributes.height;
+        if (drawableSizeFilter != nullptr) {
+            drawableSizeFilter(dstWidth, dstHeight);
+        }
     }
 
     // MetalAttachment

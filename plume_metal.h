@@ -243,6 +243,10 @@ namespace plume {
         std::vector<MetalDrawable> drawables;
         uint32_t currentAvailableDrawableIndex = 0;
         std::unique_ptr<CocoaWindow> windowWrapper;
+        // Optional. Given the window's size in pixels, it may change it to the size the drawable is made at;
+        // the layer's contents gravity says how that picture is shown in the window. Null: the window's size.
+        // Set it before the first resize(), from the thread that drives the swap chain.
+        void (*drawableSizeFilter)(uint32_t &width, uint32_t &height) = nullptr;
 
         // Present wait
         uint64_t currentPresentId = 0;
