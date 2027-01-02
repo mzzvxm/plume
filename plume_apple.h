@@ -26,8 +26,13 @@ namespace plume {
         float minNits = 0.0f;
         float sdrWhiteNits = 0.0f;
         uintptr_t displayId = 0;
+        // maximumPotentialExtendedDynamicRangeColorComponentValue: 1 without extended range.
+        float headroom = 1.0f;
     };
     AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow);
+    // The primary screen's potential headroom, for a caller without a window. Main thread only; 0 elsewhere or
+    // without a screen.
+    float queryApplePrimaryScreenHeadroom();
 
     struct AppleDisplayRefreshInfo {
         uintptr_t displayId = 0;

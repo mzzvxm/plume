@@ -128,6 +128,7 @@ namespace plume {
                 potential = [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
                 reference = [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
             }
+            out.headroom = float(potential);
             out.hdrEnabled = potential > 1.01;
             if (out.hdrEnabled) {
                 // macOS gives headroom over SDR white, not nits. The peak here is an estimate that takes
@@ -136,6 +137,22 @@ namespace plume {
             }
             std::lock_guard<std::mutex> lock(g_hdrInfoMutex);
             g_hdrInfo = out;
+        }
+    }
+
+    float queryApplePrimaryScreenHeadroom() {
+        if (![NSThread isMainThread]) {
+            return 0.0f;
+        }
+        @autoreleasepool {
+            NSScreen *screen = [[NSScreen screens] firstObject];
+            if (screen == nil) {
+                return 0.0f;
+            }
+            if (@available(macOS 10.15, *)) {
+                return float([screen maximumPotentialExtendedDynamicRangeColorComponentValue]);
+            }
+            return 1.0f;
         }
     }
 
