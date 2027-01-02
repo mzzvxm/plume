@@ -938,6 +938,13 @@ namespace plume {
         return usage;
     }
 
+    // A shader may declare a longer push constant block than its pipeline layout's range (a pass that shares a
+    // block and reads its first rows). Metal requires the bound bytes to cover the declaration, so no less than
+    // the 128 bytes Vulkan guarantees are bound, zero past the range.
+    static size_t pushBytes(uint32_t rangeSize) {
+        return std::max<size_t>(alignUp(rangeSize), 128);
+    }
+
     MTL::TextureUsage mapTextureUsage(RenderTextureFlags flags) {
         MTL::TextureUsage usage = MTL::TextureUsageShaderRead;
 
@@ -2841,12 +2848,12 @@ namespace plume {
         assert(range.binding < MAX_PUSH_CONSTANT_BINDINGS && "Push constants out of range");
 
         pushConstants.resize(activeComputePipelineLayout->pushConstantRanges.size());
-        pushConstants[rangeIndex].data.resize(alignUp(range.size));
+        pushConstants[rangeIndex].data.resize(pushBytes(range.size));
         memcpy(pushConstants[rangeIndex].data.data() + offset, data, size == 0 ? range.size : size);
         pushConstants[rangeIndex].binding = range.binding;
         pushConstants[rangeIndex].set = range.set;
         pushConstants[rangeIndex].offset = range.offset;
-        pushConstants[rangeIndex].size = alignUp(range.size);
+        pushConstants[rangeIndex].size = pushBytes(range.size);
         pushConstants[rangeIndex].stageFlags = range.stageFlags;
 
         dirtyComputeState.pushConstants = 1;
@@ -2895,12 +2902,12 @@ namespace plume {
         assert(range.binding < MAX_PUSH_CONSTANT_BINDINGS && "Push constants out of range");
 
         pushConstants.resize(activeGraphicsPipelineLayout->pushConstantRanges.size());
-        pushConstants[rangeIndex].data.resize(alignUp(range.size));
+        pushConstants[rangeIndex].data.resize(pushBytes(range.size));
         memcpy(pushConstants[rangeIndex].data.data() + offset, data, size == 0 ? range.size : size);
         pushConstants[rangeIndex].binding = range.binding;
         pushConstants[rangeIndex].set = range.set;
         pushConstants[rangeIndex].offset = range.offset;
-        pushConstants[rangeIndex].size = alignUp(range.size);
+        pushConstants[rangeIndex].size = pushBytes(range.size);
         pushConstants[rangeIndex].stageFlags = range.stageFlags;
 
         dirtyGraphicsState.pushConstants = 1;
