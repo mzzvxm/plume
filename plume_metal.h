@@ -63,7 +63,8 @@ namespace plume {
         Render,
         Compute,
         Blit,
-        Resolve
+        Resolve,
+        AccelerationStructure
     };
 
     struct ClearPipelineKey {
@@ -156,6 +157,10 @@ namespace plume {
 
     struct SamplerDescriptor: Descriptor {
         MTL::SamplerState *state;
+    };
+
+    struct AccelerationStructureDescriptor: Descriptor {
+        MTL::AccelerationStructure *accelerationStructure;
     };
 
     struct MetalDescriptorSetLayout {
@@ -361,6 +366,7 @@ namespace plume {
         MTL::ComputeCommandEncoder *activeComputeEncoder = nullptr;
         MTL::BlitCommandEncoder *activeBlitEncoder = nullptr;
         MTL::ComputeCommandEncoder *activeResolveComputeEncoder = nullptr;
+        MTL::AccelerationStructureCommandEncoder *activeAccelerationStructureEncoder = nullptr;
 
         ComputeStateFlags dirtyComputeState{};
         GraphicsStateFlags dirtyGraphicsState{};
@@ -503,6 +509,8 @@ namespace plume {
         void resolveTextureRegion(const RenderTexture *dstTexture, uint32_t dstX, uint32_t dstY, const RenderTexture *srcTexture, const RenderRect *srcRect, RenderResolveMode resolveMode) override;
         void buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) override;
         void buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) override;
+        void writeBottomLevelASCompactedSizes(RenderASCompactedSizeQuery *query, const RenderAccelerationStructure *const *structures, uint32_t count) override;
+        void copyBottomLevelASCompact(const RenderAccelerationStructure *dst, const RenderAccelerationStructure *src) override;
         void discardTexture(const RenderTexture* texture) override;
         void resetQueryPool(const RenderQueryPool *queryPool, uint32_t queryFirstIndex, uint32_t queryCount) override;
         void writeTimestamp(const RenderQueryPool *queryPool, uint32_t queryIndex) override;
@@ -517,6 +525,8 @@ namespace plume {
         void endActiveBlitEncoder();
         void checkActiveResolveTextureComputeEncoder();
         void endActiveResolveTextureComputeEncoder();
+        void checkActiveAccelerationStructureEncoder();
+        void endActiveAccelerationStructureEncoder();
         void prepareClearVertices(const RenderRect& rect, simd::float2* outVertices);
         void checkForUpdatesInGraphicsState();
         void setCommonClearState() const;
@@ -525,10 +535,12 @@ namespace plume {
         void barrierWait(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder);
         void barrierWait(MetalBarrierStage stage, MTL::ComputeCommandEncoder* encoder);
         void barrierWait(MetalBarrierStage stage, MTL::BlitCommandEncoder* encoder);
+        void barrierWait(MetalBarrierStage stage, MTL::AccelerationStructureCommandEncoder* encoder);
 
         void barrierUpdate(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder);
         void barrierUpdate(MetalBarrierStage stage, MTL::ComputeCommandEncoder* encoder);
         void barrierUpdate(MetalBarrierStage stage, MTL::BlitCommandEncoder* encoder);
+        void barrierUpdate(MetalBarrierStage stage, MTL::AccelerationStructureCommandEncoder* encoder);
 
         MTL::Fence* getBarrierStageFence(MetalBarrierStage stage);
         void setBarrier(uint64_t sourceStageMask, uint64_t destStageMask);
@@ -632,6 +644,7 @@ namespace plume {
 
     struct MetalAccelerationStructure : RenderAccelerationStructure {
         MetalDevice *device = nullptr;
+        MTL::AccelerationStructure *mtl = nullptr;
         const MetalBuffer *buffer = nullptr;
         uint64_t offset = 0;
         uint64_t size = 0;
@@ -639,6 +652,16 @@ namespace plume {
 
         MetalAccelerationStructure(MetalDevice *device, const RenderAccelerationStructureDesc &desc);
         ~MetalAccelerationStructure() override;
+    };
+
+    struct MetalASCompactedSizeQuery : RenderASCompactedSizeQuery {
+        MetalDevice *device = nullptr;
+        MTL::Buffer *buffer = nullptr;
+        uint32_t capacity = 0;
+
+        MetalASCompactedSizeQuery(MetalDevice *device, uint32_t count);
+        ~MetalASCompactedSizeQuery() override;
+        bool read(uint64_t *sizes, uint32_t count) const override;
     };
 
     struct MetalPool : RenderPool {
@@ -780,6 +803,7 @@ namespace plume {
         std::unique_ptr<RenderCommandSemaphore> createCommandSemaphore() override;
         std::unique_ptr<RenderFramebuffer> createFramebuffer(const RenderFramebufferDesc &desc) override;
         std::unique_ptr<RenderQueryPool> createQueryPool(uint32_t queryCount, RenderQueryType type) override;
+        std::unique_ptr<RenderASCompactedSizeQuery> createASCompactedSizeQuery(uint32_t count) override;
         void setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace, bool allowCompaction = false) override;
         void setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) override;
         void setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) override;
