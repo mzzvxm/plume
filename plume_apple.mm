@@ -10,6 +10,8 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 
 static uint32_t plumeGetEntryProperty(io_registry_entry_t entry, CFStringRef propertyName) {
     uint32_t value = 0;
@@ -44,6 +46,119 @@ namespace plume {
         }
         
         return RenderDeviceVendor::UNKNOWN;
+    }
+
+    static std::atomic<uint64_t> g_customMetalDrawableSize{0};
+    static std::atomic<uint64_t> g_cachedRefreshDisplayId{0};
+    static std::atomic<uint32_t> g_cachedRefreshHz{0};
+    static std::atomic<bool> g_refreshQueryQueued{false};
+
+    void setMetalCustomDrawableSize(uint32_t width, uint32_t height) {
+        if (width == 0 || height == 0) {
+            g_customMetalDrawableSize.store(0, std::memory_order_release);
+        } else {
+            g_customMetalDrawableSize.store((uint64_t(width) << 32) | uint64_t(height), std::memory_order_release);
+        }
+    }
+
+    bool getMetalCustomDrawableSize(uint32_t &width, uint32_t &height) {
+        const uint64_t packed = g_customMetalDrawableSize.load(std::memory_order_acquire);
+        if (packed == 0) {
+            width = 0;
+            height = 0;
+            return false;
+        }
+        width = uint32_t(packed >> 32);
+        height = uint32_t(packed & 0xFFFFFFFFu);
+        return true;
+    }
+
+    void configureMetalLayerScaling(void *caMetalLayer, bool customSized) {
+        if (caMetalLayer == nullptr) {
+            return;
+        }
+        CAMetalLayer *layer = (__bridge CAMetalLayer *)caMetalLayer;
+        auto apply = ^{
+            @autoreleasepool {
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                layer.contentsGravity = customSized ? kCAGravityResizeAspect : kCAGravityResize;
+                layer.backgroundColor = customSized ? CGColorGetConstantColor(kCGColorBlack) : nil;
+                [CATransaction commit];
+            }
+        };
+        if ([NSThread isMainThread]) {
+            apply();
+        } else {
+            // Retain the layer across the async main-queue hop.
+            CFRetain(caMetalLayer);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                apply();
+                CFRelease(caMetalLayer);
+            });
+        }
+    }
+
+    AppleDisplayRefreshInfo queryAppleDisplayRefreshRate(void *nsWindow) {
+        // Non-blocking on the render thread: trigger an async AppKit query to keep ProMotion
+        // maximumFramesPerSecond fresh, and fall back to CoreGraphics if the cache is not populated yet.
+        if ([NSThread isMainThread]) {
+            @autoreleasepool {
+                NSScreen *screen = nsWindow ? [(__bridge NSWindow *)nsWindow screen] : nil;
+                if (screen == nil) screen = [NSScreen mainScreen];
+                if (screen != nil) {
+                    NSNumber *num = [screen deviceDescription][@"NSScreenNumber"];
+                    if (num != nil) {
+                        g_cachedRefreshDisplayId.store((uint64_t)[num unsignedLongLongValue], std::memory_order_relaxed);
+                    }
+                    if (@available(macOS 12.0, *)) {
+                        const NSInteger fps = [screen maximumFramesPerSecond];
+                        if (fps > 0) {
+                            g_cachedRefreshHz.store(uint32_t(fps), std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        } else if (!g_refreshQueryQueued.exchange(true, std::memory_order_acq_rel)) {
+            if (nsWindow != nullptr) CFRetain(nsWindow);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                g_refreshQueryQueued.store(false, std::memory_order_release);
+                @autoreleasepool {
+                    NSScreen *screen = nsWindow ? [(__bridge NSWindow *)nsWindow screen] : nil;
+                    if (screen == nil) screen = [NSScreen mainScreen];
+                    if (screen != nil) {
+                        NSNumber *num = [screen deviceDescription][@"NSScreenNumber"];
+                        if (num != nil) {
+                            g_cachedRefreshDisplayId.store((uint64_t)[num unsignedLongLongValue], std::memory_order_relaxed);
+                        }
+                        if (@available(macOS 12.0, *)) {
+                            const NSInteger fps = [screen maximumFramesPerSecond];
+                            if (fps > 0) {
+                                g_cachedRefreshHz.store(uint32_t(fps), std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                if (nsWindow != nullptr) CFRelease(nsWindow);
+            });
+        }
+
+        AppleDisplayRefreshInfo out;
+        out.displayId = uintptr_t(g_cachedRefreshDisplayId.load(std::memory_order_relaxed));
+        out.hz = g_cachedRefreshHz.load(std::memory_order_relaxed);
+        if (out.hz == 0) {
+            CGDirectDisplayID did = CGMainDisplayID();
+            out.displayId = uintptr_t(did);
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+            if (mode != nullptr) {
+                double rate = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+                if (rate > 1.0) {
+                    out.hz = uint32_t(rate + 0.5);
+                }
+            }
+        }
+        return out;
     }
 
     CGFloat getScaleFactor(NSWindow *nsWindow) {
@@ -113,8 +228,13 @@ namespace plume {
     static void readRefreshRate(CocoaWindowState &state) {
         NSWindow *nsWindow = (__bridge NSWindow *)state.windowHandle;
         NSScreen *screen = [nsWindow screen];
+        if (screen == nil) {
+            screen = [NSScreen mainScreen];
+        }
         if (@available(macOS 12.0, *)) {
-            state.cachedRefreshRate.store((int)[screen maximumFramesPerSecond]);
+            if (screen != nil) {
+                state.cachedRefreshRate.store((int)[screen maximumFramesPerSecond]);
+            }
         }
     }
 

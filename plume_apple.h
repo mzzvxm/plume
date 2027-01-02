@@ -15,6 +15,16 @@
 namespace plume {
     RenderDeviceVendor getRenderDeviceVendor(uint64_t registryID);
 
+    struct AppleDisplayRefreshInfo {
+        uintptr_t displayId = 0;
+        uint32_t hz = 0;
+    };
+    AppleDisplayRefreshInfo queryAppleDisplayRefreshRate(void *nsWindow);
+
+    void setMetalCustomDrawableSize(uint32_t width, uint32_t height);
+    bool getMetalCustomDrawableSize(uint32_t &width, uint32_t &height);
+    void configureMetalLayerScaling(void *caMetalLayer, bool customSized);
+
     struct CocoaWindowAttributes {
         int x, y;
         int width, height;
