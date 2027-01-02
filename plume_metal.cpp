@@ -165,7 +165,7 @@ namespace plume {
                 return MTL::DataTypeTexture;
 
             case RenderDescriptorRangeType::ACCELERATION_STRUCTURE:
-                return MTL::DataTypePrimitiveAccelerationStructure;
+                return MTL::DataTypeInstanceAccelerationStructure;
 
             case RenderDescriptorRangeType::STRUCTURED_BUFFER:
             case RenderDescriptorRangeType::BYTE_ADDRESS_BUFFER:
@@ -1192,7 +1192,8 @@ namespace plume {
         this->desc = desc;
         this->device = device;
 
-        this->mtl = device->mtl->newBuffer(desc.size, mapResourceOption(desc.heapType));
+        const uint64_t allocSize = (desc.flags == RenderBufferFlag::ACCELERATION_STRUCTURE) ? 256 : std::max<uint64_t>(desc.size, 1);
+        this->mtl = device->mtl->newBuffer(allocSize, mapResourceOption(desc.heapType));
 
         addressable = desc.flags & RenderBufferFlag::DEVICE_ADDRESSABLE;
         device->addResource(mtl, addressable);
@@ -1356,15 +1357,125 @@ namespace plume {
 
     // MetalAccelerationStructure
 
+    static constexpr uint64_t MetalAccelerationStructureAlignment = 256;
+
+    static MTL::AttributeFormat mapMetalAttributeFormat(RenderFormat format) {
+        switch (format) {
+            case RenderFormat::R32G32B32_FLOAT: return MTL::AttributeFormatFloat3;
+            case RenderFormat::R32G32B32A32_FLOAT: return MTL::AttributeFormatFloat4;
+            case RenderFormat::R32G32_FLOAT: return MTL::AttributeFormatFloat2;
+            case RenderFormat::R16G16B16A16_FLOAT: return MTL::AttributeFormatHalf4;
+            case RenderFormat::R16G16_FLOAT: return MTL::AttributeFormatHalf2;
+            case RenderFormat::R16G16B16A16_SNORM: return MTL::AttributeFormatShort4Normalized;
+            case RenderFormat::R16G16_SNORM: return MTL::AttributeFormatShort2Normalized;
+            default:
+                assert(false && "Unsupported acceleration structure vertex format.");
+                return MTL::AttributeFormatFloat3;
+        }
+    }
+
+    struct MetalBLASMeshRecord {
+        const MetalBuffer *vertexBuffer = nullptr;
+        uint64_t vertexOffset = 0;
+        RenderFormat vertexFormat = RenderFormat::R32G32B32_FLOAT;
+        uint32_t vertexStride = 0;
+        uint32_t vertexCount = 0;
+        const MetalBuffer *indexBuffer = nullptr;
+        uint64_t indexOffset = 0;
+        RenderFormat indexFormat = RenderFormat::UNKNOWN;
+        uint32_t indexCount = 0;
+        bool isOpaque = true;
+    };
+
+    static MTL::PrimitiveAccelerationStructureDescriptor *createMetalPrimitiveASDescriptor(const MetalBLASMeshRecord *meshes, uint32_t meshCount, bool preferFastBuild) {
+        std::vector<NS::Object *> geometryObjects;
+        geometryObjects.reserve(meshCount);
+        for (uint32_t i = 0; i < meshCount; ++i) {
+            const MetalBLASMeshRecord &mesh = meshes[i];
+            MTL::AccelerationStructureTriangleGeometryDescriptor *geom = MTL::AccelerationStructureTriangleGeometryDescriptor::descriptor();
+            geom->setOpaque(mesh.isOpaque);
+            geom->setAllowDuplicateIntersectionFunctionInvocation(false);
+            geom->setVertexFormat(mapMetalAttributeFormat(mesh.vertexFormat));
+            geom->setVertexStride(mesh.vertexStride);
+            if (mesh.vertexBuffer != nullptr) {
+                geom->setVertexBuffer(mesh.vertexBuffer->mtl);
+                geom->setVertexBufferOffset(mesh.vertexOffset);
+            }
+            if (mesh.indexBuffer != nullptr) {
+                geom->setIndexBuffer(mesh.indexBuffer->mtl);
+                geom->setIndexBufferOffset(mesh.indexOffset);
+                geom->setIndexType(mesh.indexFormat == RenderFormat::R16_UINT ? MTL::IndexTypeUInt16 : MTL::IndexTypeUInt32);
+                geom->setTriangleCount(mesh.indexCount / 3);
+            } else {
+                geom->setTriangleCount(mesh.vertexCount / 3);
+            }
+            geometryObjects.push_back(geom);
+        }
+        NS::Array *geometryArray = NS::Array::array(geometryObjects.data(), geometryObjects.size());
+        MTL::PrimitiveAccelerationStructureDescriptor *primDesc = MTL::PrimitiveAccelerationStructureDescriptor::descriptor();
+        primDesc->setGeometryDescriptors(geometryArray);
+        MTL::AccelerationStructureUsage usage = MTL::AccelerationStructureUsageNone;
+        if (preferFastBuild) {
+            usage |= MTL::AccelerationStructureUsagePreferFastBuild;
+        }
+        primDesc->setUsage(usage);
+        return primDesc;
+    }
+
     MetalAccelerationStructure::MetalAccelerationStructure(MetalDevice *device, const RenderAccelerationStructureDesc &desc) {
         assert(device != nullptr);
         assert(desc.buffer.ref != nullptr);
 
+        MetalAutoreleasePool releasePool;
         this->device = device;
+        this->buffer = static_cast<const MetalBuffer *>(desc.buffer.ref);
+        this->offset = desc.buffer.offset;
+        this->size = desc.size;
         this->type = desc.type;
+
+        if (device->mtl != nullptr && desc.size > 0) {
+            this->mtl = device->mtl->newAccelerationStructure(desc.size);
+            if (this->mtl != nullptr) {
+                device->addResource(this->mtl, true);
+            }
+        }
     }
 
-    MetalAccelerationStructure::~MetalAccelerationStructure() { }
+    MetalAccelerationStructure::~MetalAccelerationStructure() {
+        MetalAutoreleasePool releasePool;
+        if (mtl != nullptr) {
+            device->removeResource(mtl, true);
+            mtl->release();
+        }
+    }
+
+    MetalASCompactedSizeQuery::MetalASCompactedSizeQuery(MetalDevice *device, uint32_t count) {
+        assert(device != nullptr);
+        MetalAutoreleasePool releasePool;
+        this->device = device;
+        this->capacity = count;
+        if (device->mtl != nullptr && count > 0) {
+            this->buffer = device->mtl->newBuffer(uint64_t(count) * sizeof(uint64_t), MTL::ResourceStorageModeShared);
+            if (this->buffer != nullptr) {
+                std::memset(this->buffer->contents(), 0, uint64_t(count) * sizeof(uint64_t));
+            }
+        }
+    }
+
+    MetalASCompactedSizeQuery::~MetalASCompactedSizeQuery() {
+        MetalAutoreleasePool releasePool;
+        if (buffer != nullptr) {
+            buffer->release();
+        }
+    }
+
+    bool MetalASCompactedSizeQuery::read(uint64_t *sizes, uint32_t count) const {
+        if (buffer == nullptr || sizes == nullptr || count == 0 || count > capacity) {
+            return false;
+        }
+        std::memcpy(sizes, buffer->contents(), uint64_t(count) * sizeof(uint64_t));
+        return true;
+    }
 
     // MetalPool
 
@@ -1881,7 +1992,19 @@ namespace plume {
     }
 
     void MetalDescriptorSet::setAccelerationStructure(uint32_t descriptorIndex, const RenderAccelerationStructure *accelerationStructure) {
-        // TODO: Unimplemented.
+        if (accelerationStructure == nullptr) {
+            setDescriptor(descriptorIndex, nullptr);
+            return;
+        }
+
+        const MetalAccelerationStructure *interfaceAS = static_cast<const MetalAccelerationStructure *>(accelerationStructure);
+        if (interfaceAS->mtl == nullptr) {
+            setDescriptor(descriptorIndex, nullptr);
+            return;
+        }
+
+        const AccelerationStructureDescriptor descriptor = { .accelerationStructure = interfaceAS->mtl };
+        setDescriptor(descriptorIndex, &descriptor);
     }
 
     void MetalDescriptorSet::setDescriptor(const uint32_t descriptorIndex, const Descriptor *descriptor) {
@@ -1948,6 +2071,19 @@ namespace plume {
                     } else {
                         argumentBuffer.argumentEncoder->setSamplerState(samplerDescriptor->state, argumentIndex);
                     }
+                    break;
+                }
+                case MTL::DataTypeInstanceAccelerationStructure:
+                case MTL::DataTypePrimitiveAccelerationStructure: {
+                    const AccelerationStructureDescriptor *asDescriptor = static_cast<const AccelerationStructureDescriptor *>(descriptor);
+                    nativeResource = asDescriptor->accelerationStructure;
+                    MTL::AccelerationStructure *nativeAS = static_cast<MTL::AccelerationStructure *>(nativeResource);
+                    if (device->useArgumentBuffersTier2) {
+                        *reinterpret_cast<MTL::ResourceID*>(bufferPtr + argumentOffset) = nativeAS->gpuResourceID();
+                    } else {
+                        argumentBuffer.argumentEncoder->setAccelerationStructure(nativeAS, argumentIndex);
+                    }
+                    nativeAS->retain();
                     break;
                 }
 
@@ -2093,12 +2229,12 @@ namespace plume {
         const CGSize drawableSize = CGSizeMake(width, height);
         if (const CGSize current = layer->drawableSize(); !CGSizeEqualToSize(current, drawableSize)) {
             layer->setDrawableSize(drawableSize);
+        }
 
-            for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
-                MetalDrawable &drawable = drawables[i];
-                drawable.desc.width = width;
-                drawable.desc.height = height;
-            }
+        for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
+            MetalDrawable &drawable = drawables[i];
+            drawable.desc.width = width;
+            drawable.desc.height = height;
         }
 
         return true;
@@ -2106,9 +2242,21 @@ namespace plume {
 
     bool MetalSwapChain::needsResize() const {
         MetalAutoreleasePool releasePool;
+        if (layer == nullptr) {
+            return true;
+        }
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (layer == nullptr) || (width != windowWidth) || (height != windowHeight);
+        if ((width != windowWidth) || (height != windowHeight)) {
+            return true;
+        }
+        if (windowWidth > 0 && windowHeight > 0) {
+            const CGSize current = layer->drawableSize();
+            if (uint32_t(current.width + 0.5) != windowWidth || uint32_t(current.height + 0.5) != windowHeight) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void MetalSwapChain::setVsyncEnabled(const bool vsyncEnabled) {
@@ -2380,6 +2528,7 @@ namespace plume {
         endActiveResolveTextureComputeEncoder();
         endActiveBlitEncoder();
         endActiveComputeEncoder();
+        endActiveAccelerationStructureEncoder();
 
         targetFramebuffer = nullptr;
 
@@ -2426,6 +2575,16 @@ namespace plume {
         }
     }
 
+    void MetalCommandList::barrierWait(MetalBarrierStage stage, MTL::AccelerationStructureCommandEncoder* encoder) {
+        for (int i = 0; i < MetalBarrierStage::COUNT; ++i) {
+            int &fenceIndex = fenceSlots.wait[stage][i];
+            if (fenceIndex != -1) {
+                const MTL::Fence* fence = fences[i][fenceIndex];
+                encoder->waitForFence(fence);
+            }
+        }
+    }
+
     void MetalCommandList::barrierUpdate(MetalBarrierStage stage, MTL::RenderCommandEncoder* encoder) {
         constexpr uint32_t beforeStages = MTL::RenderStageVertex | MTL::RenderStageFragment;
         const MTL::Fence* fence = getBarrierStageFence(stage);
@@ -2442,6 +2601,13 @@ namespace plume {
     }
 
     void MetalCommandList::barrierUpdate(MetalBarrierStage stage, MTL::BlitCommandEncoder* encoder) {
+        const MTL::Fence* fence = getBarrierStageFence(stage);
+        if (fence != nullptr) {
+            encoder->updateFence(fence);
+        }
+    }
+
+    void MetalCommandList::barrierUpdate(MetalBarrierStage stage, MTL::AccelerationStructureCommandEncoder* encoder) {
         const MTL::Fence* fence = getBarrierStageFence(stage);
         if (fence != nullptr) {
             encoder->updateFence(fence);
@@ -3318,11 +3484,101 @@ namespace plume {
     }
 
     void MetalCommandList::buildBottomLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, const RenderBottomLevelASBuildInfo &buildInfo) {
-        // TODO: Unimplemented.
+        assert(dstAccelerationStructure != nullptr);
+        assert(scratchBuffer.ref != nullptr);
+        assert(buildInfo.meshCount > 0);
+        assert(buildInfo.buildData.size() >= sizeof(MetalBLASMeshRecord) * buildInfo.meshCount);
+
+        MetalAutoreleasePool releasePool;
+        const auto *dstAS = static_cast<const MetalAccelerationStructure *>(dstAccelerationStructure);
+        const auto *scratchBuf = static_cast<const MetalBuffer *>(scratchBuffer.ref);
+        if (dstAS->mtl == nullptr || scratchBuf->mtl == nullptr) {
+            return;
+        }
+
+        const auto *meshes = reinterpret_cast<const MetalBLASMeshRecord *>(buildInfo.buildData.data());
+        MTL::PrimitiveAccelerationStructureDescriptor *primDesc = createMetalPrimitiveASDescriptor(meshes, buildInfo.meshCount, buildInfo.preferFastBuild);
+
+        checkActiveAccelerationStructureEncoder();
+        activeAccelerationStructureEncoder->buildAccelerationStructure(dstAS->mtl, primDesc, scratchBuf->mtl, scratchBuffer.offset);
     }
 
     void MetalCommandList::buildTopLevelAS(const RenderAccelerationStructure *dstAccelerationStructure, RenderBufferReference scratchBuffer, RenderBufferReference instancesBuffer, const RenderTopLevelASBuildInfo &buildInfo) {
-        // TODO: Unimplemented.
+        assert(dstAccelerationStructure != nullptr);
+        assert(scratchBuffer.ref != nullptr);
+        assert(instancesBuffer.ref != nullptr);
+        assert(buildInfo.instanceCount > 0);
+
+        MetalAutoreleasePool releasePool;
+        const auto *dstAS = static_cast<const MetalAccelerationStructure *>(dstAccelerationStructure);
+        const auto *scratchBuf = static_cast<const MetalBuffer *>(scratchBuffer.ref);
+        const auto *instBuf = static_cast<const MetalBuffer *>(instancesBuffer.ref);
+        if (dstAS->mtl == nullptr || scratchBuf->mtl == nullptr || instBuf->mtl == nullptr) {
+            return;
+        }
+
+        const uint32_t instanceCount = buildInfo.instanceCount;
+        MTL::Buffer *countBuf = device->mtl->newBuffer(&instanceCount, sizeof(uint32_t), MTL::ResourceStorageModeShared);
+        if (countBuf == nullptr) {
+            return;
+        }
+        mtl->addCompletedHandler([countBuf](MTL::CommandBuffer *) {
+            countBuf->release();
+        });
+
+        MTL::IndirectInstanceAccelerationStructureDescriptor *topDesc = MTL::IndirectInstanceAccelerationStructureDescriptor::descriptor();
+        topDesc->setInstanceDescriptorBuffer(instBuf->mtl);
+        topDesc->setInstanceDescriptorBufferOffset(instancesBuffer.offset);
+        topDesc->setInstanceDescriptorStride(sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor));
+        topDesc->setInstanceDescriptorType(MTL::AccelerationStructureInstanceDescriptorTypeIndirect);
+        topDesc->setMaxInstanceCount(instanceCount);
+        topDesc->setInstanceCountBuffer(countBuf);
+        topDesc->setInstanceCountBufferOffset(0);
+        MTL::AccelerationStructureUsage usage = MTL::AccelerationStructureUsageNone;
+        if (buildInfo.preferFastBuild) {
+            usage |= MTL::AccelerationStructureUsagePreferFastBuild;
+        }
+        topDesc->setUsage(usage);
+
+        checkActiveAccelerationStructureEncoder();
+        activeAccelerationStructureEncoder->buildAccelerationStructure(dstAS->mtl, topDesc, scratchBuf->mtl, scratchBuffer.offset);
+    }
+
+    void MetalCommandList::writeBottomLevelASCompactedSizes(RenderASCompactedSizeQuery *query, const RenderAccelerationStructure *const *structures, uint32_t count) {
+        if (query == nullptr || structures == nullptr || count == 0) {
+            return;
+        }
+
+        MetalAutoreleasePool releasePool;
+        auto *metalQuery = static_cast<MetalASCompactedSizeQuery *>(query);
+        if (metalQuery->buffer == nullptr || count > metalQuery->capacity) {
+            return;
+        }
+
+        checkActiveAccelerationStructureEncoder();
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto *src = static_cast<const MetalAccelerationStructure *>(structures[i]);
+            if (src != nullptr && src->mtl != nullptr) {
+                activeAccelerationStructureEncoder->writeCompactedAccelerationStructureSize(
+                    src->mtl, metalQuery->buffer, uint64_t(i) * sizeof(uint64_t), MTL::DataTypeULong);
+            }
+        }
+    }
+
+    void MetalCommandList::copyBottomLevelASCompact(const RenderAccelerationStructure *dst, const RenderAccelerationStructure *src) {
+        if (dst == nullptr || src == nullptr) {
+            return;
+        }
+
+        MetalAutoreleasePool releasePool;
+        const auto *dstAS = static_cast<const MetalAccelerationStructure *>(dst);
+        const auto *srcAS = static_cast<const MetalAccelerationStructure *>(src);
+        if (dstAS->mtl == nullptr || srcAS->mtl == nullptr) {
+            return;
+        }
+
+        checkActiveAccelerationStructureEncoder();
+        activeAccelerationStructureEncoder->copyAndCompactAccelerationStructure(srcAS->mtl, dstAS->mtl);
     }
 
     void MetalCommandList::discardTexture(const RenderTexture* texture) {
@@ -3411,6 +3667,9 @@ namespace plume {
           break;
         case EncoderType::Resolve:
           endActiveResolveTextureComputeEncoder();
+          break;
+        case EncoderType::AccelerationStructure:
+          endActiveAccelerationStructureEncoder();
           break;
         default:
           assert(false && "Unknown encoder type.");
@@ -3767,6 +4026,36 @@ namespace plume {
         }
     }
 
+    void MetalCommandList::checkActiveAccelerationStructureEncoder() {
+        endOtherEncoders(EncoderType::AccelerationStructure);
+        activeType = EncoderType::AccelerationStructure;
+
+        if (activeAccelerationStructureEncoder == nullptr) {
+            activeAccelerationStructureEncoder = mtl->accelerationStructureCommandEncoder();
+            activeAccelerationStructureEncoder->retain();
+            activeAccelerationStructureEncoder->setLabel(MTLSTR("Acceleration Structure Encoder"));
+
+            if (timestampWaitPending) {
+                activeAccelerationStructureEncoder->waitForFence(timestampQueryFence);
+                timestampWaitPending = false;
+            }
+
+            startedEncoding = true;
+
+            barrierWait(MetalBarrierStage::COMPUTE, activeAccelerationStructureEncoder);
+        }
+    }
+
+    void MetalCommandList::endActiveAccelerationStructureEncoder() {
+        if (activeAccelerationStructureEncoder != nullptr) {
+            barrierUpdate(MetalBarrierStage::COMPUTE, activeAccelerationStructureEncoder);
+            activeAccelerationStructureEncoder->updateFence(timestampQueryFence);
+            activeAccelerationStructureEncoder->endEncoding();
+            activeAccelerationStructureEncoder->release();
+            activeAccelerationStructureEncoder = nullptr;
+        }
+    }
+
     void MetalCommandList::bindEncoderResources(MTL::CommandEncoder* encoder, bool isCompute) {
         if (device->residencySet != nullptr) {
             // No need to do anything if residency sets are in use.
@@ -3857,7 +4146,6 @@ namespace plume {
     }
 
     std::unique_ptr<RenderSwapChain> MetalCommandQueue::createSwapChain(const RenderSwapChainDesc &desc) {
-        // HDR10 output is not wired on Metal.
         if (desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR) {
             return nullptr;
         }
@@ -4006,8 +4294,11 @@ namespace plume {
 
         // Fill capabilities.
         // https://developer.apple.com/documentation/metal/device-inspection
-        // TODO: Support Raytracing.
-        // capabilities.raytracing = mtl->supportsRaytracing();
+        // Dedicated hardware ray tracing cores require Apple GPU Family 9 (M3 / A17 Pro) or newer;
+        // M1/M2 (Apple 7/8) only expose shader-emulated ray traversal.
+        const bool supportsRT = mtl->supportsRaytracing() && mtl->supportsFamily(MTL::GPUFamilyApple9);
+        capabilities.raytracing = supportsRT;
+        capabilities.rayQuery = supportsRT;
         capabilities.maxTextureSize = mtl->supportsFamily(MTL::GPUFamilyApple3) ? 16384 : 8192;
         capabilities.sampleLocations = mtl->programmableSamplePositionsSupported();
         capabilities.resolveRegion = true;
@@ -4109,7 +4400,8 @@ namespace plume {
     }
 
     std::unique_ptr<RenderAccelerationStructure> MetalDevice::createAccelerationStructure(const RenderAccelerationStructureDesc &desc) {
-        return std::make_unique<MetalAccelerationStructure>(this, desc);
+        auto structure = std::make_unique<MetalAccelerationStructure>(this, desc);
+        return (structure->mtl != nullptr) ? std::move(structure) : nullptr;
     }
 
     std::unique_ptr<RenderPool> MetalDevice::createPool(const RenderPoolDesc &desc) {
@@ -4141,12 +4433,101 @@ namespace plume {
         return std::make_unique<MetalQueryPool>(this, queryCount);
     }
 
+    std::unique_ptr<RenderASCompactedSizeQuery> MetalDevice::createASCompactedSizeQuery(uint32_t count) {
+        if (count == 0 || !capabilities.rayQuery) {
+            return nullptr;
+        }
+        auto query = std::make_unique<MetalASCompactedSizeQuery>(this, count);
+        return (query->buffer != nullptr) ? std::move(query) : nullptr;
+    }
+
     void MetalDevice::setBottomLevelASBuildInfo(RenderBottomLevelASBuildInfo &buildInfo, const RenderBottomLevelASMesh *meshes, uint32_t meshCount, bool preferFastBuild, bool preferFastTrace, bool allowCompaction) {
-        // TODO: Unimplemented (Raytracing).
+        assert(meshes != nullptr);
+        assert(meshCount > 0);
+
+        MetalAutoreleasePool releasePool;
+        buildInfo.buildData.resize(sizeof(MetalBLASMeshRecord) * meshCount);
+        auto *records = reinterpret_cast<MetalBLASMeshRecord *>(buildInfo.buildData.data());
+        uint32_t primitiveCount = 0;
+
+        for (uint32_t i = 0; i < meshCount; ++i) {
+            const RenderBottomLevelASMesh &mesh = meshes[i];
+            MetalBLASMeshRecord &rec = records[i];
+            rec.vertexBuffer = static_cast<const MetalBuffer *>(mesh.vertexBuffer.ref);
+            rec.vertexOffset = mesh.vertexBuffer.offset;
+            rec.vertexFormat = mesh.vertexFormat;
+            rec.vertexStride = mesh.vertexStride;
+            rec.vertexCount = mesh.vertexCount;
+            rec.indexBuffer = static_cast<const MetalBuffer *>(mesh.indexBuffer.ref);
+            rec.indexOffset = mesh.indexBuffer.offset;
+            rec.indexFormat = mesh.indexFormat;
+            rec.indexCount = mesh.indexCount;
+            rec.isOpaque = mesh.isOpaque;
+            primitiveCount += (rec.indexBuffer != nullptr) ? (mesh.indexCount / 3) : (mesh.vertexCount / 3);
+        }
+
+        MTL::PrimitiveAccelerationStructureDescriptor *primDesc = createMetalPrimitiveASDescriptor(records, meshCount, preferFastBuild);
+        const MTL::AccelerationStructureSizes sizes = mtl->accelerationStructureSizes(primDesc);
+
+        buildInfo.meshCount = meshCount;
+        buildInfo.allowCompaction = allowCompaction;
+        buildInfo.primitiveCount = primitiveCount;
+        buildInfo.preferFastBuild = preferFastBuild;
+        buildInfo.preferFastTrace = preferFastTrace;
+        buildInfo.accelerationStructureSize = alignUp(std::max<uint64_t>(sizes.accelerationStructureSize, MetalAccelerationStructureAlignment), MetalAccelerationStructureAlignment);
+        buildInfo.scratchSize = alignUp(std::max<uint64_t>(sizes.buildScratchBufferSize, MetalAccelerationStructureAlignment), MetalAccelerationStructureAlignment);
     }
 
     void MetalDevice::setTopLevelASBuildInfo(RenderTopLevelASBuildInfo &buildInfo, const RenderTopLevelASInstance *instances, uint32_t instanceCount, bool preferFastBuild, bool preferFastTrace) {
-        // TODO: Unimplemented (Raytracing).
+        assert(instances != nullptr);
+        assert(instanceCount > 0);
+
+        MetalAutoreleasePool releasePool;
+        buildInfo.instancesBufferData.resize(sizeof(MTL::IndirectAccelerationStructureInstanceDescriptor) * instanceCount, 0);
+        auto *dstInstances = reinterpret_cast<MTL::IndirectAccelerationStructureInstanceDescriptor *>(buildInfo.instancesBufferData.data());
+
+        for (uint32_t i = 0; i < instanceCount; ++i) {
+            const RenderTopLevelASInstance &inst = instances[i];
+            auto &dst = dstInstances[i];
+            // Transpose 3x4 row-major RenderAffineTransform into 4x3 column-major MTL::PackedFloat4x3.
+            for (int col = 0; col < 4; ++col) {
+                dst.transformationMatrix.columns[col] = MTL::PackedFloat3(
+                    inst.transform.m[0][col],
+                    inst.transform.m[1][col],
+                    inst.transform.m[2][col]
+                );
+            }
+            dst.options = inst.cullDisable
+                ? MTL::AccelerationStructureInstanceOptionDisableTriangleCulling
+                : MTL::AccelerationStructureInstanceOptionNone;
+            dst.mask = inst.instanceMask;
+            dst.intersectionFunctionTableOffset = inst.instanceContributionToHitGroupIndex;
+            dst.userID = inst.instanceID;
+            if (inst.bottomLevelASObject != nullptr) {
+                const auto *blas = static_cast<const MetalAccelerationStructure *>(inst.bottomLevelASObject);
+                assert(blas->type == RenderAccelerationStructureType::BOTTOM_LEVEL);
+                dst.accelerationStructureID = (blas->mtl != nullptr) ? blas->mtl->gpuResourceID() : MTL::ResourceID{0};
+            } else {
+                dst.accelerationStructureID = MTL::ResourceID{0};
+            }
+        }
+
+        MTL::IndirectInstanceAccelerationStructureDescriptor *topDesc = MTL::IndirectInstanceAccelerationStructureDescriptor::descriptor();
+        topDesc->setInstanceDescriptorType(MTL::AccelerationStructureInstanceDescriptorTypeIndirect);
+        topDesc->setMaxInstanceCount(instanceCount);
+        MTL::AccelerationStructureUsage usage = MTL::AccelerationStructureUsageNone;
+        if (preferFastBuild) {
+            usage |= MTL::AccelerationStructureUsagePreferFastBuild;
+        }
+        topDesc->setUsage(usage);
+
+        const MTL::AccelerationStructureSizes sizes = mtl->accelerationStructureSizes(topDesc);
+
+        buildInfo.instanceCount = instanceCount;
+        buildInfo.preferFastBuild = preferFastBuild;
+        buildInfo.preferFastTrace = preferFastTrace;
+        buildInfo.accelerationStructureSize = alignUp(std::max<uint64_t>(sizes.accelerationStructureSize, MetalAccelerationStructureAlignment), MetalAccelerationStructureAlignment);
+        buildInfo.scratchSize = alignUp(std::max<uint64_t>(sizes.buildScratchBufferSize, MetalAccelerationStructureAlignment), MetalAccelerationStructureAlignment);
     }
 
     void MetalDevice::setShaderBindingTableInfo(RenderShaderBindingTableInfo &tableInfo, const RenderShaderBindingGroups &groups, const RenderPipeline *pipeline, RenderDescriptorSet **descriptorSets, uint32_t descriptorSetCount) {
