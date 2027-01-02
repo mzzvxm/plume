@@ -2009,6 +2009,10 @@ namespace plume {
         this->windowWrapper = std::make_unique<CocoaWindow>(desc.renderWindow.window);
         getWindowSize(width, height);
 
+        uint32_t customW = 0, customH = 0;
+        const bool customSized = getMetalCustomDrawableSize(customW, customH);
+        configureMetalLayerScaling(layer, customSized);
+
         // Set the layer's drawable size to match the window size
         if (width > 0 && height > 0) {
             layer->setDrawableSize(CGSizeMake(width, height));
@@ -2090,15 +2094,19 @@ namespace plume {
             return false;
         }
 
+        uint32_t customW = 0, customH = 0;
+        const bool customSized = getMetalCustomDrawableSize(customW, customH);
+        configureMetalLayerScaling(layer, customSized);
+
         const CGSize drawableSize = CGSizeMake(width, height);
         if (const CGSize current = layer->drawableSize(); !CGSizeEqualToSize(current, drawableSize)) {
             layer->setDrawableSize(drawableSize);
+        }
 
-            for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
-                MetalDrawable &drawable = drawables[i];
-                drawable.desc.width = width;
-                drawable.desc.height = height;
-            }
+        for (uint32_t i = 0; i < MAX_DRAWABLES; i++) {
+            MetalDrawable &drawable = drawables[i];
+            drawable.desc.width = width;
+            drawable.desc.height = height;
         }
 
         return true;
@@ -2106,9 +2114,21 @@ namespace plume {
 
     bool MetalSwapChain::needsResize() const {
         MetalAutoreleasePool releasePool;
+        if (layer == nullptr) {
+            return true;
+        }
         uint32_t windowWidth, windowHeight;
         getWindowSize(windowWidth, windowHeight);
-        return (layer == nullptr) || (width != windowWidth) || (height != windowHeight);
+        if ((width != windowWidth) || (height != windowHeight)) {
+            return true;
+        }
+        if (windowWidth > 0 && windowHeight > 0) {
+            const CGSize current = layer->drawableSize();
+            if (uint32_t(current.width + 0.5) != windowWidth || uint32_t(current.height + 0.5) != windowHeight) {
+                return true;
+            }
+        }
+        return false;
     }
 
     void MetalSwapChain::setVsyncEnabled(const bool vsyncEnabled) {
@@ -2191,6 +2211,12 @@ namespace plume {
     }
 
     void MetalSwapChain::getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const {
+        uint32_t customW = 0, customH = 0;
+        if (getMetalCustomDrawableSize(customW, customH) && customW > 0 && customH > 0) {
+            dstWidth = customW;
+            dstHeight = customH;
+            return;
+        }
         MetalAutoreleasePool releasePool;
         CocoaWindowAttributes attributes;
         windowWrapper->getWindowAttributes(&attributes);
