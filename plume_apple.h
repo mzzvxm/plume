@@ -29,6 +29,12 @@ namespace plume {
     };
     AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow);
 
+    struct AppleDisplayRefreshInfo {
+        uintptr_t displayId = 0;
+        uint32_t hz = 0;
+    };
+    AppleDisplayRefreshInfo queryAppleDisplayRefreshRate(void *nsWindow);
+
     struct CocoaWindowAttributes {
         int x, y;
         int width, height;

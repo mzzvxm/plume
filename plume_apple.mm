@@ -157,6 +157,72 @@ namespace plume {
         return g_hdrInfo;
     }
 
+    static std::atomic<uint64_t> g_cachedRefreshDisplayId{0};
+    static std::atomic<uint32_t> g_cachedRefreshHz{0};
+    static std::atomic<bool> g_refreshQueryQueued{false};
+
+    AppleDisplayRefreshInfo queryAppleDisplayRefreshRate(void *nsWindow) {
+        // Non-blocking on the render thread: trigger an async AppKit query to keep ProMotion
+        // maximumFramesPerSecond fresh, and fall back to CoreGraphics if the cache is not populated yet.
+        if ([NSThread isMainThread]) {
+            @autoreleasepool {
+                NSScreen *screen = nsWindow ? [(__bridge NSWindow *)nsWindow screen] : nil;
+                if (screen == nil) screen = [NSScreen mainScreen];
+                if (screen != nil) {
+                    NSNumber *num = [screen deviceDescription][@"NSScreenNumber"];
+                    if (num != nil) {
+                        g_cachedRefreshDisplayId.store((uint64_t)[num unsignedLongLongValue], std::memory_order_relaxed);
+                    }
+                    if (@available(macOS 12.0, *)) {
+                        const NSInteger fps = [screen maximumFramesPerSecond];
+                        if (fps > 0) {
+                            g_cachedRefreshHz.store(uint32_t(fps), std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+        } else if (!g_refreshQueryQueued.exchange(true, std::memory_order_acq_rel)) {
+            if (nsWindow != nullptr) CFRetain(nsWindow);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                g_refreshQueryQueued.store(false, std::memory_order_release);
+                @autoreleasepool {
+                    NSScreen *screen = nsWindow ? [(__bridge NSWindow *)nsWindow screen] : nil;
+                    if (screen == nil) screen = [NSScreen mainScreen];
+                    if (screen != nil) {
+                        NSNumber *num = [screen deviceDescription][@"NSScreenNumber"];
+                        if (num != nil) {
+                            g_cachedRefreshDisplayId.store((uint64_t)[num unsignedLongLongValue], std::memory_order_relaxed);
+                        }
+                        if (@available(macOS 12.0, *)) {
+                            const NSInteger fps = [screen maximumFramesPerSecond];
+                            if (fps > 0) {
+                                g_cachedRefreshHz.store(uint32_t(fps), std::memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
+                if (nsWindow != nullptr) CFRelease(nsWindow);
+            });
+        }
+
+        AppleDisplayRefreshInfo out;
+        out.displayId = uintptr_t(g_cachedRefreshDisplayId.load(std::memory_order_relaxed));
+        out.hz = g_cachedRefreshHz.load(std::memory_order_relaxed);
+        if (out.hz == 0) {
+            CGDirectDisplayID did = CGMainDisplayID();
+            out.displayId = uintptr_t(did);
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+            if (mode != nullptr) {
+                double rate = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+                if (rate > 1.0) {
+                    out.hz = uint32_t(rate + 0.5);
+                }
+            }
+        }
+        return out;
+    }
+
     CGFloat getScaleFactor(NSWindow *nsWindow) {
 #ifdef PLUME_APPLE_RETINA_ENABLED
         return [nsWindow backingScaleFactor];
