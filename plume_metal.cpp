@@ -2132,6 +2132,7 @@ namespace plume {
         this->layer = static_cast<CA::MetalLayer*>(desc.renderWindow.view);
         layer->setDevice(commandQueue->device->mtl);
         layer->setPixelFormat(mapPixelFormat(desc.format));
+        configureMetalLayerColorSpace(layer, desc.colorSpace);
 
         this->commandQueue = commandQueue;
         this->desc = desc;
@@ -2262,6 +2263,13 @@ namespace plume {
     bool MetalSwapChain::isVsyncEnabled() const {
         MetalAutoreleasePool releasePool;
         return layer->displaySyncEnabled();
+    }
+
+    bool MetalSwapChain::setHdrMetadata(const RenderHdrMetadata &metadata) {
+        if (desc.colorSpace != RenderSwapChainColorSpace::HDR10_ST2084 || layer == nullptr) {
+            return false;
+        }
+        return setMetalLayerHdrMetadata(layer, metadata);
     }
 
     uint32_t MetalSwapChain::getWidth() const {
@@ -4145,8 +4153,16 @@ namespace plume {
     }
 
     std::unique_ptr<RenderSwapChain> MetalCommandQueue::createSwapChain(const RenderSwapChainDesc &desc) {
-        if (desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR) {
+        if (desc.colorSpace != RenderSwapChainColorSpace::SRGB_NONLINEAR &&
+            desc.colorSpace != RenderSwapChainColorSpace::HDR10_ST2084) {
             return nullptr;
+        }
+        if (desc.colorSpace == RenderSwapChainColorSpace::HDR10_ST2084) {
+            const AppleDisplayHdrInfo hdrInfo = queryAppleDisplayHdrInfo(desc.renderWindow.window);
+            if (hdrInfo.known && !hdrInfo.hdrEnabled) {
+                fprintf(stderr, "Metal HDR10: display does not support Extended Dynamic Range (HDR); falling back to SDR.\n");
+                return nullptr;
+            }
         }
 
         return std::make_unique<MetalSwapChain>(this, desc);
