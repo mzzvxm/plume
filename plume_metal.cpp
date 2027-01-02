@@ -3548,6 +3548,14 @@ namespace plume {
         topDesc->setUsage(usage);
 
         checkActiveAccelerationStructureEncoder();
+        // The instances name their bottom level structures by id only, which Metal can't see. Without a
+        // residency set (before macOS 15) they are made resident here.
+        if (device->residencySet == nullptr) {
+            std::lock_guard lock(device->resourcesMutex);
+            for (const auto *resource : device->gpuAddressableResources) {
+                activeAccelerationStructureEncoder->useResource(resource, MTL::ResourceUsageRead);
+            }
+        }
         activeAccelerationStructureEncoder->buildAccelerationStructure(dstAS->mtl, topDesc, scratchBuf->mtl, scratchBuffer.offset);
     }
 

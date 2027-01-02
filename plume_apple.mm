@@ -7,8 +7,9 @@
 
 #include "plume_apple.h"
 
-#include <algorithm>
+#include <atomic>
 #include <cstdio>
+#include <mutex>
 
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
@@ -77,11 +78,8 @@ namespace plume {
             if (@available(macOS 10.15, *)) {
                 layer.EDRMetadata = nil;
             }
-            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            if (cs != nullptr) {
-                layer.colorspace = cs;
-                CGColorSpaceRelease(cs);
-            }
+            // No colour space is what a layer starts with: SDR stays as it was before HDR was ever on.
+            layer.colorspace = nil;
             return true;
         }
     }
@@ -104,54 +102,59 @@ namespace plume {
         }
     }
 
-    AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow) {
-        __block AppleDisplayHdrInfo out;
-        auto readOnMain = ^{
-            @autoreleasepool {
-                NSScreen *screen = nil;
-                if (nsWindow != nullptr) {
-                    NSWindow *win = (__bridge NSWindow *)nsWindow;
-                    screen = [win screen];
-                }
-                if (screen == nil) {
-                    screen = [NSScreen mainScreen];
-                }
-                if (screen == nil) {
-                    return;
-                }
-                out.known = true;
-                NSDictionary *desc = [screen deviceDescription];
-                NSNumber *num = desc[@"NSScreenNumber"];
-                if (num != nil) {
-                    out.displayId = (uintptr_t)[num unsignedLongLongValue];
-                }
-                CGFloat maxPotential = 1.0;
-                CGFloat maxCurrent = 1.0;
-                CGFloat maxReference = 0.0;
-                if (@available(macOS 10.15, *)) {
-                    maxPotential = [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
-                    maxCurrent = [screen maximumExtendedDynamicRangeColorComponentValue];
-                }
-                if (@available(macOS 10.15, *)) {
-                    maxReference = [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
-                }
-                out.hdrEnabled = maxPotential > 1.01;
-                const CGFloat headroom = maxReference > 1.0 ? maxReference : (maxPotential > 1.0 ? maxPotential : maxCurrent);
-                if (out.hdrEnabled) {
-                    // macOS EDR headroom is relative to SDR white (~100 nits reference; MacBook XDR reaches ~16x = 1600 nits).
-                    out.peakNits = float(headroom * 100.0);
-                    out.fullFrameNits = float(std::min<double>(headroom * 100.0, 1000.0));
-                    out.minNits = 0.0f;
-                    out.sdrWhiteNits = 200.0f;
-                }
+    static std::mutex g_hdrInfoMutex;
+    static AppleDisplayHdrInfo g_hdrInfo;
+    static std::atomic<bool> g_hdrQueryQueued{false};
+
+    // Main thread only: NSScreen is AppKit's.
+    static void readAppleDisplayHdrInfo(NSWindow *window) {
+        @autoreleasepool {
+            NSScreen *screen = window != nil ? [window screen] : nil;
+            if (screen == nil) {
+                screen = [NSScreen mainScreen];
             }
-        };
-        if ([NSThread isMainThread]) {
-            readOnMain();
-        } else {
-            dispatch_sync(dispatch_get_main_queue(), readOnMain);
+            if (screen == nil) {
+                return;
+            }
+            AppleDisplayHdrInfo out;
+            out.known = true;
+            NSNumber *number = [screen deviceDescription][@"NSScreenNumber"];
+            if (number != nil) {
+                out.displayId = (uintptr_t)[number unsignedLongLongValue];
+            }
+            CGFloat potential = 1.0;
+            CGFloat reference = 0.0;
+            if (@available(macOS 10.15, *)) {
+                potential = [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
+                reference = [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
+            }
+            out.hdrEnabled = potential > 1.01;
+            if (out.hdrEnabled) {
+                // macOS gives headroom over SDR white, not nits. The peak here is an estimate that takes
+                // SDR white as 100 nits; the full frame level and SDR white are not reported.
+                out.peakNits = float((reference > 1.0 ? reference : potential) * 100.0);
+            }
+            std::lock_guard<std::mutex> lock(g_hdrInfoMutex);
+            g_hdrInfo = out;
         }
-        return out;
+    }
+
+    // Any thread, and never waits for the main one: a caller on another thread gets the last answer
+    // (unknown at first) and asks the main thread to look again. Waiting could deadlock against a main
+    // thread that is joining the caller.
+    AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow) {
+        NSWindow *window = (__bridge NSWindow *)nsWindow;
+        if ([NSThread isMainThread]) {
+            readAppleDisplayHdrInfo(window);
+        } else if (!g_hdrQueryQueued.exchange(true)) {
+            // The block holds the window until it has run.
+            dispatch_async(dispatch_get_main_queue(), ^{
+                readAppleDisplayHdrInfo(window);
+                g_hdrQueryQueued.store(false);
+            });
+        }
+        std::lock_guard<std::mutex> lock(g_hdrInfoMutex);
+        return g_hdrInfo;
     }
 
     CGFloat getScaleFactor(NSWindow *nsWindow) {
