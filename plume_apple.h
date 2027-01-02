@@ -15,6 +15,20 @@
 namespace plume {
     RenderDeviceVendor getRenderDeviceVendor(uint64_t registryID);
 
+    bool configureMetalLayerColorSpace(void *caMetalLayer, RenderSwapChainColorSpace colorSpace);
+    bool setMetalLayerHdrMetadata(void *caMetalLayer, const RenderHdrMetadata &metadata);
+
+    struct AppleDisplayHdrInfo {
+        bool known = false;
+        bool hdrEnabled = false;
+        float peakNits = 0.0f;
+        float fullFrameNits = 0.0f;
+        float minNits = 0.0f;
+        float sdrWhiteNits = 0.0f;
+        uintptr_t displayId = 0;
+    };
+    AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow);
+
     struct CocoaWindowAttributes {
         int x, y;
         int width, height;

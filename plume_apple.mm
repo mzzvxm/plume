@@ -7,9 +7,14 @@
 
 #include "plume_apple.h"
 
+#include <algorithm>
+#include <cstdio>
+
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
 #import <IOKit/IOKitLib.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAEDRMetadata.h>
 
 static uint32_t plumeGetEntryProperty(io_registry_entry_t entry, CFStringRef propertyName) {
     uint32_t value = 0;
@@ -44,6 +49,109 @@ namespace plume {
         }
         
         return RenderDeviceVendor::UNKNOWN;
+    }
+
+    bool configureMetalLayerColorSpace(void *caMetalLayer, RenderSwapChainColorSpace colorSpace) {
+        if (caMetalLayer == nullptr) {
+            return false;
+        }
+        @autoreleasepool {
+            CAMetalLayer *layer = (__bridge CAMetalLayer *)caMetalLayer;
+            if (colorSpace == RenderSwapChainColorSpace::HDR10_ST2084) {
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+                if (cs == nullptr) {
+                    fprintf(stderr, "Metal HDR10: kCGColorSpaceITUR_2100_PQ is unavailable.\n");
+                    return false;
+                }
+                layer.wantsExtendedDynamicRangeContent = YES;
+                layer.colorspace = cs;
+                CGColorSpaceRelease(cs);
+                if (@available(macOS 10.15, *)) {
+                    layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:0.0f
+                                                                        maxLuminance:1000.0f
+                                                                  opticalOutputScale:10000.0f];
+                }
+                return true;
+            }
+            layer.wantsExtendedDynamicRangeContent = NO;
+            if (@available(macOS 10.15, *)) {
+                layer.EDRMetadata = nil;
+            }
+            CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (cs != nullptr) {
+                layer.colorspace = cs;
+                CGColorSpaceRelease(cs);
+            }
+            return true;
+        }
+    }
+
+    bool setMetalLayerHdrMetadata(void *caMetalLayer, const RenderHdrMetadata &metadata) {
+        if (caMetalLayer == nullptr) {
+            return false;
+        }
+        @autoreleasepool {
+            if (@available(macOS 10.15, *)) {
+                CAMetalLayer *layer = (__bridge CAMetalLayer *)caMetalLayer;
+                const float minLum = metadata.minMasteringLuminance >= 0.0f ? metadata.minMasteringLuminance : 0.0f;
+                const float maxLum = metadata.maxMasteringLuminance > 0.0f ? metadata.maxMasteringLuminance : 1000.0f;
+                layer.EDRMetadata = [CAEDRMetadata HDR10MetadataWithMinLuminance:minLum
+                                                                    maxLuminance:maxLum
+                                                              opticalOutputScale:10000.0f];
+                return true;
+            }
+            return false;
+        }
+    }
+
+    AppleDisplayHdrInfo queryAppleDisplayHdrInfo(void *nsWindow) {
+        __block AppleDisplayHdrInfo out;
+        auto readOnMain = ^{
+            @autoreleasepool {
+                NSScreen *screen = nil;
+                if (nsWindow != nullptr) {
+                    NSWindow *win = (__bridge NSWindow *)nsWindow;
+                    screen = [win screen];
+                }
+                if (screen == nil) {
+                    screen = [NSScreen mainScreen];
+                }
+                if (screen == nil) {
+                    return;
+                }
+                out.known = true;
+                NSDictionary *desc = [screen deviceDescription];
+                NSNumber *num = desc[@"NSScreenNumber"];
+                if (num != nil) {
+                    out.displayId = (uintptr_t)[num unsignedLongLongValue];
+                }
+                CGFloat maxPotential = 1.0;
+                CGFloat maxCurrent = 1.0;
+                CGFloat maxReference = 0.0;
+                if (@available(macOS 10.15, *)) {
+                    maxPotential = [screen maximumPotentialExtendedDynamicRangeColorComponentValue];
+                    maxCurrent = [screen maximumExtendedDynamicRangeColorComponentValue];
+                }
+                if (@available(macOS 10.15, *)) {
+                    maxReference = [screen maximumReferenceExtendedDynamicRangeColorComponentValue];
+                }
+                out.hdrEnabled = maxPotential > 1.01;
+                const CGFloat headroom = maxReference > 1.0 ? maxReference : (maxPotential > 1.0 ? maxPotential : maxCurrent);
+                if (out.hdrEnabled) {
+                    // macOS EDR headroom is relative to SDR white (~100 nits reference; MacBook XDR reaches ~16x = 1600 nits).
+                    out.peakNits = float(headroom * 100.0);
+                    out.fullFrameNits = float(std::min<double>(headroom * 100.0, 1000.0));
+                    out.minNits = 0.0f;
+                    out.sdrWhiteNits = 200.0f;
+                }
+            }
+        };
+        if ([NSThread isMainThread]) {
+            readOnMain();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), readOnMain);
+        }
+        return out;
     }
 
     CGFloat getScaleFactor(NSWindow *nsWindow) {
