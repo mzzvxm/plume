@@ -1298,7 +1298,12 @@ namespace plume {
 
         // Shader write usage only where the caller asks for it (UNORDERED_ACCESS): Apple GPUs store a texture
         // that a shader may write without lossless compression, which costs memory bandwidth on every pass.
-        descriptor->setUsage(mapTextureUsage(desc.flags));
+        // The stencil plane of a depth-stencil texture is read through a view of another pixel format.
+        MTL::TextureUsage usage = mapTextureUsage(desc.flags);
+        if (RenderFormatIsStencil(desc.format)) {
+            usage |= MTL::TextureUsagePixelFormatView;
+        }
+        descriptor->setUsage(usage);
 
         this->mtl = device->mtl->newTexture(descriptor);
         device->addResource(mtl);
